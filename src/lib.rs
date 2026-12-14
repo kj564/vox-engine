@@ -154,7 +154,55 @@ pub fn progress(t: f32, start: f32, dur: f32) -> f32 {
 pub struct Assets {
     dir: PathBuf,
     images: HashMap<String, Arc<Pixmap>>,
+    layers: HashMap<String, Arc<LayerImage>>,
     font: FontArc,
+}
+
+/// Layer full-canvas (mis. hasil VectorCraft) yang border transparannya
+/// sudah dipangkas saat load. `offset`/`orig_size` menjaga koordinat
+/// aslinya, jadi pivot dan posisi tidak berubah — yang dibuang hanya
+/// piksel transparan yang selama ini ikut diraster tiap frame.
+/// Pada demo refimg Materi 10 (45 layer 1920x1080) ini menyisakan
+/// ~14% piksel dari total full-canvas.
+pub struct LayerImage {
+    pub pixmap: Arc<Pixmap>,
+    pub offset: (f32, f32),
+    pub orig_size: (f32, f32),
+}
+
+fn premultiplied_pixmap(img: &image::RgbaImage) -> Pixmap {
+    let (w, h) = img.dimensions();
+    let mut pm = Pixmap::new(w.max(1), h.max(1)).expect("pixmap aset");
+    // tiny-skia menyimpan premultiplied alpha
+    for (dst, src) in pm.data_mut().chunks_exact_mut(4).zip(img.pixels()) {
+        let a = src[3] as u32;
+        dst[0] = (src[0] as u32 * a / 255) as u8;
+        dst[1] = (src[1] as u32 * a / 255) as u8;
+        dst[2] = (src[2] as u32 * a / 255) as u8;
+        dst[3] = src[3];
+    }
+    pm
+}
+
+/// Pangkas border transparan (alpha == 0); kembalikan (gambar, offset).
+fn trim_transparent(img: &image::RgbaImage) -> (image::RgbaImage, (u32, u32)) {
+    let (w, h) = img.dimensions();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    for (x, y, px) in img.enumerate_pixels() {
+        if px[3] > 0 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + 1);
+            max_y = max_y.max(y + 1);
+        }
+    }
+    if max_x == 0 {
+        // Sepenuhnya transparan: 1x1 kosong, offset 0.
+        return (image::RgbaImage::new(1, 1), (0, 0));
+    }
+    let cropped = image::imageops::crop_imm(img, min_x, min_y, max_x - min_x, max_y - min_y)
+        .to_image();
+    (cropped, (min_x, min_y))
 }
 
 impl Assets {
@@ -165,24 +213,40 @@ impl Assets {
             let img = image::open(&path)
                 .unwrap_or_else(|e| panic!("gagal buka aset {}: {e}", path.display()))
                 .to_rgba8();
-            let (w, h) = img.dimensions();
-            let mut pm = Pixmap::new(w, h).expect("pixmap aset");
-            // tiny-skia menyimpan premultiplied alpha
-            for (dst, src) in pm.data_mut().chunks_exact_mut(4).zip(img.pixels()) {
-                let a = src[3] as u32;
-                dst[0] = (src[0] as u32 * a / 255) as u8;
-                dst[1] = (src[1] as u32 * a / 255) as u8;
-                dst[2] = (src[2] as u32 * a / 255) as u8;
-                dst[3] = src[3];
-            }
-            images.insert(name.to_string(), Arc::new(pm));
+            images.insert(name.to_string(), Arc::new(premultiplied_pixmap(&img)));
         }
         let font_data = std::fs::read(font_path).expect("font tidak ditemukan");
         let font = FontArc::try_from_vec(font_data).expect("font tidak valid");
-        Self { dir: dir.to_path_buf(), images, font }
+        Self { dir: dir.to_path_buf(), images, layers: HashMap::new(), font }
     }
     pub fn image(&self, name: &str) -> Arc<Pixmap> {
         self.images.get(name).unwrap_or_else(|| panic!("aset {name} belum dimuat")).clone()
+    }
+    /// Muat layer full-canvas dengan border transparan terpangkas.
+    /// Gambar dengan `Canvas::layer`, koordinat tetap koordinat canvas asal.
+    pub fn add_layers(&mut self, layer_names: &[&str]) {
+        for name in layer_names {
+            let path = self.dir.join(name);
+            let img = image::open(&path)
+                .unwrap_or_else(|e| panic!("gagal buka layer {}: {e}", path.display()))
+                .to_rgba8();
+            let orig_size = (img.width() as f32, img.height() as f32);
+            let (cropped, offset) = trim_transparent(&img);
+            self.layers.insert(
+                name.to_string(),
+                Arc::new(LayerImage {
+                    pixmap: Arc::new(premultiplied_pixmap(&cropped)),
+                    offset: (offset.0 as f32, offset.1 as f32),
+                    orig_size,
+                }),
+            );
+        }
+    }
+    pub fn layer(&self, name: &str) -> Arc<LayerImage> {
+        self.layers
+            .get(name)
+            .unwrap_or_else(|| panic!("layer {name} belum dimuat (add_layers)"))
+            .clone()
     }
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
@@ -367,6 +431,76 @@ impl Canvas {
         let paint = PixmapPaint { opacity: opacity.clamp(0.0, 1.0), ..Default::default() };
         self.pixmap.draw_pixmap(0, 0, img.as_ref(), &paint, transform, None);
     }
+
+    /// Seperti `image`, tapi rotasi/skala berporos pada `pivot`
+    /// (koordinat piksel gambar asal, mis. bahu/leher/antena rig maskot —
+    /// setara bone Rive/Lottie). (`px`, `py`) adalah posisi pivot itu di
+    /// canvas; `height` tinggi target gambar utuh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_pivot(
+        &mut self,
+        img: &Pixmap,
+        px: f32,
+        py: f32,
+        height: f32,
+        scale_x: f32,
+        scale_y: f32,
+        rotate_deg: f32,
+        flip: bool,
+        opacity: f32,
+        pivot: (f32, f32),
+    ) {
+        if opacity <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let s = height / img.height() as f32;
+        let sx = s * scale_x * if flip { -1.0 } else { 1.0 };
+        let sy = s * scale_y;
+        let transform = Transform::from_translate(px, py)
+            .pre_concat(Transform::from_rotate(rotate_deg))
+            .pre_concat(Transform::from_scale(sx, sy))
+            .pre_concat(Transform::from_translate(-pivot.0, -pivot.1));
+        let paint = PixmapPaint { opacity: opacity.clamp(0.0, 1.0), ..Default::default() };
+        self.pixmap.draw_pixmap(0, 0, img.as_ref(), &paint, transform, None);
+    }
+
+    /// Gambar `LayerImage` terpangkas dengan poros `pivot` dalam koordinat
+    /// canvas asal layer (mis. 1920x1080). (`px`, `py`) posisi pivot di
+    /// canvas tujuan; `height` tinggi target canvas asal layer.
+    /// Hasil visual sama dengan menggambar layer full-canvas, tanpa
+    /// meraster border transparannya.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer(
+        &mut self,
+        layer: &LayerImage,
+        px: f32,
+        py: f32,
+        height: f32,
+        scale_x: f32,
+        scale_y: f32,
+        rotate_deg: f32,
+        flip: bool,
+        opacity: f32,
+        pivot: (f32, f32),
+    ) {
+        if opacity <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let s = height / layer.orig_size.1;
+        let sx = s * scale_x * if flip { -1.0 } else { 1.0 };
+        let sy = s * scale_y;
+        // Pivot dalam koordinat pixmap terpangkas = pivot asal - offset.
+        let transform = Transform::from_translate(px, py)
+            .pre_concat(Transform::from_rotate(rotate_deg))
+            .pre_concat(Transform::from_scale(sx, sy))
+            .pre_concat(Transform::from_translate(
+                -(pivot.0 - layer.offset.0),
+                -(pivot.1 - layer.offset.1),
+            ));
+        let paint = PixmapPaint { opacity: opacity.clamp(0.0, 1.0), ..Default::default() };
+        self.pixmap
+            .draw_pixmap(0, 0, layer.pixmap.as_ref().as_ref(), &paint, transform, None);
+    }
 }
 
 // ---------- Render ----------
@@ -485,4 +619,29 @@ pub fn render_video(
     let status = child.wait().expect("tunggu ffmpeg");
     assert!(status.success(), "ffmpeg gagal: {status}");
     start.elapsed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_keeps_only_opaque_bbox_and_offset() {
+        let mut img = image::RgbaImage::new(10, 8);
+        img.put_pixel(3, 2, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(6, 5, image::Rgba([0, 255, 0, 128]));
+        let (cropped, offset) = trim_transparent(&img);
+        assert_eq!(offset, (3, 2));
+        assert_eq!(cropped.dimensions(), (4, 4));
+        assert_eq!(cropped.get_pixel(0, 0)[3], 255);
+        assert_eq!(cropped.get_pixel(3, 3)[3], 128);
+    }
+
+    #[test]
+    fn trim_fully_transparent_is_1x1() {
+        let img = image::RgbaImage::new(4, 4);
+        let (cropped, offset) = trim_transparent(&img);
+        assert_eq!(cropped.dimensions(), (1, 1));
+        assert_eq!(offset, (0, 0));
+    }
 }
