@@ -1,11 +1,5 @@
-node_modules/
-.next/
-out/
-build/
-coverage/
-.env
-.DS_Store
-*.log
-uiux-books/
-scripts/
-.zscripts/
+/target
+/check
+*.mp4
+*.png
+assets/
