@@ -3,7 +3,7 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.1.0). The core that our own production needs is
+> Status: **alpha** (v0.2.0). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
 
@@ -43,6 +43,8 @@ dominated by x264 encoding.
 | `<Audio>` per Sequence | `RenderOpts.audio_files`, concatenated via ffmpeg |
 | `renderMedia` | `render_video()` — parallel raster → ffmpeg |
 | `renderStill` | `render_still()` / CLI `still <frame> <out.png>` |
+| SVG / shapes / CSS transforms | `Path2D`, `polygon`, rotated `ellipse_fill`, `Fill` gradients, `StrokeStyle`, `clip_*`, `save/restore/translate/rotate_deg/scale/transform_pivot`, semantic `group(name, opacity, …)` |
+| Curved text | `text_on_arc()` |
 
 Animation principles (spring overshoot, anticipation, squash-and-stretch,
 follow-through, stagger, idle breathing) are just code in your composition
@@ -58,28 +60,28 @@ features are done, the rest is mapped, not claimed.
 |---|---|---|
 | Composition (w/h/fps/duration) | ✅ | `VideoConfig`, demo 1920×1080 30 fps, 834 frames |
 | Sequence (from/duration, local frame) | ✅ | 3 sequences, exact manifest timing |
-| Series / Loop | 🟡 | Sequential Sequences work; Loop helper planned |
+| Series / Loop | ✅ | `Series::new(&[45, 255])`, `series.at(frame)`, `loop_frame()` — used in crab demo |
 | useCurrentFrame / useVideoConfig | ✅ | `FrameCtx` |
 | spring (damping/stiffness/mass) | ✅ | Analytic, bouncy/smooth/snappy presets |
 | interpolate + extrapolate clamp | ✅ | `interpolate()` with clamped ends |
 | Easing (cubic/back/elastic/bezier) | ✅ | `easing` module |
-| interpolateColors | 🟡 | Colors computed manually per frame; lerp helper planned |
-| AbsoluteFill / CSS layout | 🟡 | Explicit coordinates on Canvas; no DOM |
+| interpolateColors | ✅ | `interpolate_colors()` multi-stop; sky shift in crab demo |
+| AbsoluteFill / CSS layout | 🟡 | Explicit coordinates + transform stack (`translate/rotate/scale/skew/transform_pivot`, `save/restore`); no DOM |
 | Img / staticFile / prefetch | ✅ | `Assets` preloads PNGs; transform/flip/opacity/squash |
 | AnimatedImage (GIF/WebP) | 🟡 | Sequential PNG frames possible; no need yet |
 | Video / OffthreadVideo | 🟡 | ffmpeg frame-pipe decode planned |
 | Audio (volume, trim, loop) | ✅/🟡 | Per-Sequence concat proven; volume/trim via ffmpeg filters planned |
-| useAudioData / audio visualization | 🟡 | Offline waveform analysis planned |
+| useAudioData / audio visualization | ✅ | `audio_waveform()` peaks + `audio_spectrum()` Goertzel bins via ffmpeg decode; verified on 440 Hz tone |
 | Transitions | ✅ | Fade/slide/spring written in the composition |
 | Captions/subtitles | ✅ | Timed label chips/headlines; SRT burn-in planned |
 | Data-driven props / parametrize | ✅ | Composition is a Rust function; manifest JSON read as data |
 | calculateMetadata | 🟡 | Duration from manifest; helper planned |
 | delayRender/continueRender | ➖ | Assets preload synchronously; no async per-frame loading |
-| random(seed) | 🟡 | Seeded RNG planned |
+| random(seed) | ✅ | `random(seed)` splitmix64, deterministic |
 | Still (renderStill) | ✅ | CLI `still` |
-| GIF | 🟡 | ffmpeg palettegen; not wrapped in CLI yet |
+| GIF | ✅ | `render_gif()` one-pass palettegen; crab demo GIF |
 | Codecs H264/H265/VP8/VP9/ProRes | ✅ | Anything ffmpeg encodes; demo is H264 crf 18 |
-| Transparent video (alpha) | 🟡 | RGBA pixmap exists; ProRes 4444/WebM alpha planned |
+| Transparent video (alpha) | ✅ | `render_alpha_video()` VP9 yuva WebM / ProRes 4444 MOV; corner alpha 0 verified |
 | 3D (@remotion/three) | ➖ | Our style is flat-vector 2D |
 | Lottie | ➖ | Our assets are layered SVG/PNG |
 | Skia (@remotion/skia) | ✅ | tiny-skia is the same rasterizer family |
@@ -108,6 +110,30 @@ VOX_DEMO_ASSETS=/path/to/assets ./target/release/vox-engine
 
 To make your own video, write a composition function and call
 `render_video()` from `src/lib.rs` — that's the whole engine.
+
+New in v0.2.0 (canvas API v2, closing the gaps our own mascot production
+hit: no polygon, no rotated ellipse, primitive-only style):
+
+- Free paths: `Path2D` (move/line/quad/cubic/arc), `polygon`, `polyline`,
+  `bezier`, `fill_path` / `stroke_path`
+- `Fill` solid / linear / radial gradients, `StrokeStyle` (round cap/join,
+  dash), rotated `ellipse_fill` / `ellipse_stroke`, `soft_shadow`
+- General transforms with pivot + semantic layer groups:
+  `save/restore`, `translate`, `rotate_deg`, `scale`, `skew_deg`,
+  `transform_pivot`, `group("mata-kanan", opacity, |c| …)`, `clip_path` /
+  `clip_rect` / `clip_rounded_rect` / `clip_circle`
+- `text_on_arc()` curved text, `interpolate_colors()`, `Series`, `loop_frame()`,
+  `random(seed)`, `audio_waveform()` / `audio_spectrum()`
+- `render_gif()`, `render_alpha_video()` (WebM VP9 alpha / ProRes 4444),
+  `tiny_skia` re-exported for low-level types
+
+Proof: `examples/demo_kepiting.rs` — a Duolingo-style crab mascot drawn
+entirely with the v2 API (gradient body, bezier claws/eye-stalks, rotated
+spots/blush, clipped sea, arc title), 300 frames 1280×720 rendered +
+encoded in ~11.5 s (26 fps incl. x264) on the small VM, plus GIF and
+alpha WebM from the same composition. Canvas micro-bench
+(`examples/bench_canvas.rs`, 300 frames 1280×720 single-thread):
+83.1 fps before → 82.2 fps after (within noise; old primitives unchanged).
 
 ## License
 
