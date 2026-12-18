@@ -3,7 +3,7 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.3.0). The core that our own production needs is
+> Status: **alpha** (v0.3.5). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
 
@@ -73,10 +73,10 @@ features are done, the rest is mapped, not claimed.
 | Audio (volume, trim, loop) | ✅/🟡 | Per-Sequence concat proven; volume/trim via ffmpeg filters planned |
 | useAudioData / audio visualization | ✅ | `audio_waveform()` peaks + `audio_spectrum()` Goertzel bins via ffmpeg decode; verified on 440 Hz tone |
 | Transitions | ✅ | Built-in `render_transition`: hard cut, fade, slide L/R/up, diagonal wipe, zoom (v0.3) |
-| Captions/subtitles | ✅ | Word-by-word karaoke caption with active-word chip + UI safe zone (v0.3); SRT burn-in planned |
-| Pattern/texture fill | ✅ | `Fill::pattern` tile repeat/mirror/pad, scale/offset/rotation; procedural checker/dots/stripes tiles (v0.3) |
-| Shadow & 2D lighting | ✅ | Colored drop shadow, inner glow, glossy highlight, radial light (Screen), vignette (v0.3) |
-| Blur / glow | ✅ | `blur_pixmap`/`blur_layer`/`blur_region` (frosted), neon `glow` (v0.3) |
+| Captions/subtitles | ✅ | Word-by-word karaoke caption with active-word chip + UI safe zone (v0.3); SRT import `parse_srt` + word-timing JSON `parse_word_timing_json` (ASR/TTS, no serde) + `caption_at` (v0.3.5) |
+| Pattern/texture fill | ✅ | `Fill::pattern` tile repeat/mirror/pad, scale/offset/rotation; procedural checker/dots/stripes tiles (v0.3); tile from image file PNG/JPEG `load_pattern_tile` / `Assets::add_pattern` (v0.3.5) |
+| Shadow & 2D lighting | ✅ | Colored drop shadow, inner glow, glossy highlight, radial light (Screen), vignette (v0.3); shadow/glow/blur offsets+radii in world units, follow camera zoom/rotation (v0.3.5) |
+| Blur / glow | ✅ | `blur_pixmap`/`blur_layer`/`blur_region` (frosted), neon `glow` (v0.3); true-gaussian/Kovesi hybrid blur, +3.5…20 dB PSNR vs box3 at equal cost (`examples/bench_blur.rs`), `blur_region_world` (v0.3.5) |
 | Mesh warp | ✅ | `MeshWarp` control grid (identity/wave/custom), per-triangle affine texture mapping (v0.3) |
 | Particles | ✅ | Deterministic seeded emitters: confetti, sparkle, bubble — pure function of time (v0.3) |
 | Camera zoom/pan | ✅ | `Camera` + `camera_move` with easing, log-zoom interpolation; text follows camera (v0.3) |
@@ -147,6 +147,23 @@ wipe/zoom) as a Sequence helper, audio-reactive scale/opacity/bars, and
 export presets (Shorts 1080×1920, 16:9, 1:1, 720p). All additive: the
 old primitives keep their fast paths (canvas micro-bench unchanged
 within VM noise, same checksum). 18 unit tests cover old + new API.
+
+New in v0.3.5 (fine-tuning after a self-rated 74/100 for v0.3.0):
+shadow/glow/blur effects now work in **world space** — offsets and radii
+follow camera zoom/rotation instead of staying screen-sized; blur is a
+**true-gaussian / Kovesi 3-box hybrid** (exact gaussian for small crops,
+O(1) Kovesi boxes with exact variance elsewhere): measured +3.5…20 dB
+PSNR against a true-gaussian reference at the same cost as the old
+box blur (`examples/bench_blur.rs`); captions import real timing via
+**`parse_srt`** and **`parse_word_timing_json`** (ASR/TTS word timings,
+seconds or milliseconds, no serde dependency) with `caption_at`;
+pattern tiles load **from image files** (PNG/JPEG) via
+`load_pattern_tile` / `Assets::add_pattern`; karaoke active-word layout
+no longer overlaps neighbours; per-feature examples index with snippets
+in `examples/README.md`; GitHub Actions CI (build + unit tests + bench
+smoke). 22 unit tests. Proof: `examples/demo_v035.rs` — 14 s vertical
+Shorts, camera-zoom world effects, frosted gaussian panel, SRT caption,
+file pattern + JSON-timing caption.
 
 Proof: `examples/demo_v030.rs` — one 21 s vertical Shorts composition
 (1080×1920, 24 fps) showing every v0.3 feature scene by scene with

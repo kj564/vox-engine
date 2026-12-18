@@ -1,6 +1,6 @@
 [package]
 name = "vox-engine"
-version = "0.3.0"
+version = "0.3.5"
 edition = "2021"
 description = "A lightweight Rust alternative to Remotion: declarative video compositions rendered natively, no headless browser"
 license = "MIT"
@@ -8,7 +8,7 @@ repository = "https://github.com/kj564/vox-engine"
 
 [dependencies]
 tiny-skia = "0.11"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ab_glyph = "0.2"
 
 [profile.release]

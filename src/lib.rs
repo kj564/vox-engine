@@ -159,6 +159,7 @@ pub struct Assets {
     dir: PathBuf,
     images: HashMap<String, Arc<Pixmap>>,
     layers: HashMap<String, Arc<LayerImage>>,
+    patterns: HashMap<String, Arc<Pixmap>>,
     font: FontArc,
     fonts: HashMap<String, FontArc>,
 }
@@ -222,7 +223,8 @@ impl Assets {
         }
         let font_data = std::fs::read(font_path).expect("font tidak ditemukan");
         let font = FontArc::try_from_vec(font_data).expect("font tidak valid");
-        Self { dir: dir.to_path_buf(), images, layers: HashMap::new(), font, fonts: HashMap::new() }
+        Self { dir: dir.to_path_buf(), images, layers: HashMap::new(),
+               patterns: HashMap::new(), font, fonts: HashMap::new() }
     }
     pub fn image(&self, name: &str) -> Arc<Pixmap> {
         self.images.get(name).unwrap_or_else(|| panic!("aset {name} belum dimuat")).clone()
@@ -251,6 +253,18 @@ impl Assets {
         self.layers
             .get(name)
             .unwrap_or_else(|| panic!("layer {name} belum dimuat (add_layers)"))
+            .clone()
+    }
+    /// Muat tile pattern dari file gambar (PNG/JPEG) di direktori aset
+    /// (v0.3.5). Pakai dengan `Fill::pattern(assets.pattern("kain.png"), …)`.
+    pub fn add_pattern(&mut self, name: &str) -> Result<(), String> {
+        let tile = load_pattern_tile(&self.dir.join(name))?;
+        self.patterns.insert(name.to_string(), tile);
+        Ok(())
+    }
+    pub fn pattern(&self, name: &str) -> Arc<Pixmap> {
+        self.patterns.get(name)
+            .unwrap_or_else(|| panic!("pattern {name} belum dimuat (add_pattern)"))
             .clone()
     }
     pub fn path(&self, name: &str) -> PathBuf {
@@ -1100,9 +1114,10 @@ pub fn pattern_stripes(c1: Color, c2: Color, stripe_w: u32) -> Arc<Pixmap> {
     Arc::new(pm)
 }
 
-/// Blur kotak 3 pass (aproksimasi gaussian) pada pixmap premultiplied.
-/// Radius dalam piksel; radius <= 0.5 mengembalikan salinan apa adanya.
-pub fn blur_pixmap(src: &Pixmap, radius: f32) -> Pixmap {
+/// Blur kotak 3 pass lama (v0.3.0), dipertahankan untuk perbandingan
+/// kualitas/biaya di `examples/bench_blur.rs`. Kode baru pakai
+/// `blur_pixmap` (gaussian sejati / Kovesi).
+pub fn blur_pixmap_box3(src: &Pixmap, radius: f32) -> Pixmap {
     let (w, h) = (src.width() as usize, src.height() as usize);
     let mut cur = src.data().to_vec();
     let r = radius.round() as i32;
@@ -1114,40 +1129,168 @@ pub fn blur_pixmap(src: &Pixmap, radius: f32) -> Pixmap {
     let mut tmp = vec![0u8; cur.len()];
     let div = 2 * r + 1;
     for _ in 0..3 {
-        for y in 0..h {
-            let row = y * w * 4;
-            let mut acc = [0i32; 4];
-            for x in -r..=r {
-                let i = row + x.clamp(0, w as i32 - 1) as usize * 4;
-                for ch in 0..4 { acc[ch] += cur[i + ch] as i32; }
-            }
-            for x in 0..w {
-                let i = row + x * 4;
-                for ch in 0..4 { tmp[i + ch] = (acc[ch] / div) as u8; }
-                let out_i = row + (x as i32 - r).clamp(0, w as i32 - 1) as usize * 4;
-                let in_i = row + (x as i32 + r + 1).clamp(0, w as i32 - 1) as usize * 4;
-                for ch in 0..4 {
-                    acc[ch] += cur[in_i + ch] as i32 - cur[out_i + ch] as i32;
-                }
-            }
-        }
+        box_blur_h(&cur, &mut tmp, w, h, r, div);
         std::mem::swap(&mut cur, &mut tmp);
+        box_blur_v(&cur, &mut tmp, w, h, r, div);
+        std::mem::swap(&mut cur, &mut tmp);
+    }
+    let mut pm = Pixmap::new(src.width(), src.height()).expect("blur");
+    pm.data_mut().copy_from_slice(&cur);
+    pm
+}
+
+fn box_blur_h(cur: &[u8], tmp: &mut [u8], w: usize, h: usize, r: i32, div: i32) {
+    let half = div / 2;
+    for y in 0..h {
+        let row = y * w * 4;
+        let mut acc = [0i32; 4];
+        for x in -r..=r {
+            let i = row + x.clamp(0, w as i32 - 1) as usize * 4;
+            for ch in 0..4 { acc[ch] += cur[i + ch] as i32; }
+        }
         for x in 0..w {
-            let mut acc = [0i32; 4];
-            for y in -r..=r {
-                let i = (y.clamp(0, h as i32 - 1) as usize * w + x) * 4;
-                for ch in 0..4 { acc[ch] += cur[i + ch] as i32; }
-            }
-            for y in 0..h {
-                let i = (y * w + x) * 4;
-                for ch in 0..4 { tmp[i + ch] = (acc[ch] / div) as u8; }
-                let out_i = ((y as i32 - r).clamp(0, h as i32 - 1) as usize * w + x) * 4;
-                let in_i = ((y as i32 + r + 1).clamp(0, h as i32 - 1) as usize * w + x) * 4;
-                for ch in 0..4 {
-                    acc[ch] += cur[in_i + ch] as i32 - cur[out_i + ch] as i32;
-                }
+            let i = row + x * 4;
+            for ch in 0..4 { tmp[i + ch] = ((acc[ch] + half) / div) as u8; }
+            let out_i = row + (x as i32 - r).clamp(0, w as i32 - 1) as usize * 4;
+            let in_i = row + (x as i32 + r + 1).clamp(0, w as i32 - 1) as usize * 4;
+            for ch in 0..4 {
+                acc[ch] += cur[in_i + ch] as i32 - cur[out_i + ch] as i32;
             }
         }
+    }
+}
+fn box_blur_v(cur: &[u8], tmp: &mut [u8], w: usize, h: usize, r: i32, div: i32) {
+    let half = div / 2;
+    for x in 0..w {
+        let mut acc = [0i32; 4];
+        for y in -r..=r {
+            let i = (y.clamp(0, h as i32 - 1) as usize * w + x) * 4;
+            for ch in 0..4 { acc[ch] += cur[i + ch] as i32; }
+        }
+        for y in 0..h {
+            let i = (y * w + x) * 4;
+            for ch in 0..4 { tmp[i + ch] = ((acc[ch] + half) / div) as u8; }
+            let out_i = ((y as i32 - r).clamp(0, h as i32 - 1) as usize * w + x) * 4;
+            let in_i = ((y as i32 + r + 1).clamp(0, h as i32 - 1) as usize * w + x) * 4;
+            for ch in 0..4 {
+                acc[ch] += cur[in_i + ch] as i32 - cur[out_i + ch] as i32;
+            }
+        }
+    }
+}
+
+/// Muat tile pattern dari file gambar PNG/JPEG (v0.3.5) — tekstur foto/
+/// kain/kertas asli, bukan hanya tile prosedural. Error jelas, bukan panic.
+pub fn load_pattern_tile(path: &Path) -> Result<Arc<Pixmap>, String> {
+    let img = image::open(path)
+        .map_err(|e| format!("tile pattern tidak terbaca {}: {e}", path.display()))?
+        .to_rgba8();
+    Ok(Arc::new(premultiplied_pixmap(&img)))
+}
+
+impl Fill {
+    /// Pattern langsung dari file gambar (PNG/JPEG), berulang.
+    pub fn pattern_file(path: &Path, scale: f32, offset: (f32, f32))
+        -> Result<Fill, String> {
+        Ok(Fill::pattern(load_pattern_tile(path)?, scale, offset))
+    }
+}
+
+/// Ukuran 3 kotak Kovesi untuk sigma gaussian tertentu: aproksimasi
+/// gaussian terbaik dari 3 box blur (variansi total = sigma^2 persis),
+/// biaya O(1) per piksel berapa pun radiusnya.
+fn kovesi_box_sizes(sigma: f32) -> [i32; 3] {
+    let n = 3.0f32;
+    let w_ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as i32;
+    if wl % 2 == 0 { wl -= 1; }
+    let wl = wl.max(1);
+    let wu = wl + 2;
+    let m_ideal = (12.0 * sigma * sigma - n * (wl * wl) as f32
+        - 4.0 * n * wl as f32 - 3.0 * n)
+        / (-4.0 * wl as f32 - 4.0);
+    let m = m_ideal.round().clamp(0.0, n) as usize;
+    let mut sizes = [wu; 3];
+    for s in sizes.iter_mut().take(m) { *s = wl; }
+    sizes
+}
+
+/// Blur gaussian sejati terpisah (kernel terpotong 3 sigma, akumulasi
+/// f32): referensi kualitas. Biaya O(radius) per piksel per sumbu.
+pub fn blur_pixmap_gaussian(src: &Pixmap, sigma: f32) -> Pixmap {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    if sigma < 0.3 || w == 0 || h == 0 {
+        let mut pm = Pixmap::new(src.width(), src.height()).expect("blur");
+        pm.data_mut().copy_from_slice(src.data());
+        return pm;
+    }
+    let r = (sigma * 3.0).ceil() as i32;
+    let mut kernel: Vec<f32> = (-r..=r)
+        .map(|x| (-(x * x) as f32 / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let ksum: f32 = kernel.iter().sum();
+    for k in &mut kernel { *k /= ksum; }
+    let mut cur: Vec<f32> = src.data().iter().map(|&v| v as f32).collect();
+    let mut tmp = vec![0f32; cur.len()];
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            let mut acc = [0f32; 4];
+            for (ki, k) in kernel.iter().enumerate() {
+                let sx = (x as i32 + ki as i32 - r).clamp(0, w as i32 - 1) as usize;
+                let i = row + sx * 4;
+                for ch in 0..4 { acc[ch] += cur[i + ch] * k; }
+            }
+            let i = row + x * 4;
+            tmp[i..i + 4].copy_from_slice(&acc);
+        }
+    }
+    std::mem::swap(&mut cur, &mut tmp);
+    for x in 0..w {
+        for y in 0..h {
+            let mut acc = [0f32; 4];
+            for (ki, k) in kernel.iter().enumerate() {
+                let sy = (y as i32 + ki as i32 - r).clamp(0, h as i32 - 1) as usize;
+                let i = (sy * w + x) * 4;
+                for ch in 0..4 { acc[ch] += cur[i + ch] * k; }
+            }
+            let i = (y * w + x) * 4;
+            tmp[i..i + 4].copy_from_slice(&acc);
+        }
+    }
+    let mut pm = Pixmap::new(src.width(), src.height()).expect("blur");
+    for (dst, v) in pm.data_mut().iter_mut().zip(tmp.iter()) {
+        *dst = v.round().clamp(0.0, 255.0) as u8;
+    }
+    pm
+}
+
+/// Blur utama (v0.3.5). `radius` dibaca sebagai sigma gaussian — setara
+/// kasar dengan lebar blur v0.3.0 (box r 3-pass punya sigma ~sqrt(r(r+1))).
+/// Jalur hibrida kualitas/biaya, terukur di `examples/bench_blur.rs`:
+/// crop kecil -> gaussian sejati f32; selebihnya
+/// -> 3 kotak Kovesi O(1) (variansi persis sigma^2, pembulatan benar).
+pub fn blur_pixmap(src: &Pixmap, radius: f32) -> Pixmap {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    if radius < 0.5 || w == 0 || h == 0 {
+        let mut pm = Pixmap::new(src.width(), src.height()).expect("blur");
+        pm.data_mut().copy_from_slice(src.data());
+        return pm;
+    }
+    // tap-ops gaussian ~ piksel * (6*radius+1) * 2 sumbu; ambang 8 jt:
+    // crop shadow/glow kecil dapat gaussian persis, sisanya Kovesi
+    let tap_ops = w as f64 * h as f64 * (6.0 * radius as f64 + 1.0) * 2.0;
+    if tap_ops <= 8_000_000.0 {
+        return blur_pixmap_gaussian(src, radius);
+    }
+    let mut cur = src.data().to_vec();
+    let mut tmp = vec![0u8; cur.len()];
+    for size in kovesi_box_sizes(radius) {
+        let r = (size - 1) / 2;
+        if r < 1 { continue; }
+        box_blur_h(&cur, &mut tmp, w, h, r, size);
+        std::mem::swap(&mut cur, &mut tmp);
+        box_blur_v(&cur, &mut tmp, w, h, r, size);
         std::mem::swap(&mut cur, &mut tmp);
     }
     let mut pm = Pixmap::new(src.width(), src.height()).expect("blur");
@@ -1245,6 +1388,18 @@ impl Canvas {
         let rect = tiny_skia::IntRect::from_xywh(
             x0, y0, (x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32)?;
         pm.clone_rect(rect).map(|crop| (crop, x0, y0))
+    }
+    /// Skala efektif transform aktif (sqrt |det|): pengali ruang dunia ->
+    /// layar. Efek shadow/glow/blur memakai ini (v0.3.5) sehingga radius
+    /// dan offset-nya ikut zoom kamera, bukan tetap di ruang layar.
+    fn world_scale(&self) -> f32 {
+        let t = self.state.transform;
+        (t.sx * t.sy - t.kx * t.ky).abs().sqrt().max(0.01)
+    }
+    /// Vektor ruang dunia -> vektor layar (rotasi+skala kamera diterapkan).
+    fn world_vec(&self, dx: f32, dy: f32) -> (f32, f32) {
+        let t = self.state.transform;
+        (t.sx * dx + t.kx * dy, t.ky * dx + t.sy * dy)
     }
     fn composite(&mut self, pm: &Pixmap, dx: f32, dy: f32, opacity: f32) {
         let paint = PixmapPaint {
@@ -1385,14 +1540,19 @@ impl Canvas {
 
     // --- bayangan & lighting 2D (v0.3) ---
     /// Gambar `draw` dengan drop shadow berwarna di belakangnya.
-    /// Shadow dirender di ruang layar (offset tidak ikut zoom kamera).
+    /// v0.3.5: offset + radius blur dalam satuan RUANG DUNIA — ikut
+    /// zoom/rotasi kamera (sebelumnya ruang layar, shadow menyusut
+    /// relatif bentuk saat kamera zoom-in).
     pub fn with_shadow(&mut self, style: ShadowStyle, draw: impl Fn(&mut Canvas)) {
+        let scale = self.world_scale();
+        let blur_px = style.blur * scale;
+        let (odx, ody) = self.world_vec(style.dx, style.dy);
         let layer = self.offscreen(|c| draw(c));
         if let Some((crop, cx, cy)) =
-            Self::crop_to_alpha(&layer, (style.blur * 2.0).ceil() as i32 + 2) {
+            Self::crop_to_alpha(&layer, (blur_px * 3.0).ceil() as i32 + 2) {
             let shadow = blur_pixmap(
-                &tint_alpha(&crop, style.color, style.opacity), style.blur);
-            self.composite(&shadow, cx as f32 + style.dx, cy as f32 + style.dy, 1.0);
+                &tint_alpha(&crop, style.color, style.opacity), blur_px);
+            self.composite(&shadow, cx as f32 + odx, cy as f32 + ody, 1.0);
         }
         draw(self);
     }
@@ -1471,20 +1631,24 @@ impl Canvas {
     // --- blur & glow (v0.3) ---
     /// Gambar layer lalu blur hasilnya (gaussian aproksimasi) sebelum
     /// dikomposit — untuk latar lembut / depth-of-field sederhana.
+    /// `radius` dalam satuan ruang dunia (ikut kamera, v0.3.5).
     pub fn blur_layer(&mut self, radius: f32, draw: impl FnOnce(&mut Canvas)) {
+        let radius = radius * self.world_scale();
         let layer = self.offscreen(draw);
         if let Some((crop, cx, cy)) =
-            Self::crop_to_alpha(&layer, (radius * 2.0).ceil() as i32 + 2) {
+            Self::crop_to_alpha(&layer, (radius * 3.0).ceil() as i32 + 2) {
             let blurred = blur_pixmap(&crop, radius);
             self.composite(&blurred, cx as f32, cy as f32, 1.0);
         }
     }
     /// Glow neon: halo warna dari bentuk `draw`, lalu bentuknya sendiri.
+    /// `radius` halo dalam satuan ruang dunia (ikut kamera, v0.3.5).
     pub fn glow(&mut self, color: Color, radius: f32, strength: f32,
                 draw: impl Fn(&mut Canvas)) {
+        let radius = radius * self.world_scale();
         let layer = self.offscreen(|c| draw(c));
         let Some((crop, cx, cy)) =
-            Self::crop_to_alpha(&layer, (radius * 2.0).ceil() as i32 + 2) else {
+            Self::crop_to_alpha(&layer, (radius * 3.0).ceil() as i32 + 2) else {
             draw(self);
             return;
         };
@@ -1538,6 +1702,40 @@ impl Canvas {
         self.restore();
     }
 
+    /// Seperti `blur_region`, tapi rect + radius + corner dalam satuan
+    /// RUANG DUNIA (v0.3.5): panel frosted ikut kamera. Area layar yang
+    /// diblur adalah bbox hasil transform rect dunia; clip-nya mengikuti
+    /// rounded-rect dunia yang tertransformasi (rotasi kamera dihormati).
+    pub fn blur_region_world(&mut self, x: f32, y: f32, w: f32, h: f32,
+                             radius: f32, corner: f32) {
+        let t = self.state.transform;
+        let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+        let screen: Vec<(f32, f32)> = corners.iter().map(|&(px, py)| {
+            (t.sx * px + t.kx * py + t.tx, t.ky * px + t.sy * py + t.ty)
+        }).collect();
+        let min_x = screen.iter().fold(f32::MAX, |m, p| m.min(p.0)).floor();
+        let min_y = screen.iter().fold(f32::MAX, |m, p| m.min(p.1)).floor();
+        let max_x = screen.iter().fold(f32::MIN, |m, p| m.max(p.0)).ceil();
+        let max_y = screen.iter().fold(f32::MIN, |m, p| m.max(p.1)).ceil();
+        let rect = tiny_skia::IntRect::from_xywh(
+            min_x.max(0.0) as i32, min_y.max(0.0) as i32,
+            (max_x - min_x).max(0.0) as u32, (max_y - min_y).max(0.0) as u32);
+        let Some(rect) = rect else { return };
+        let Some(crop) = self.pixmap.clone_rect(rect) else { return };
+        let blurred = blur_pixmap(&crop, radius * self.world_scale());
+        self.save();
+        // clip dalam ruang dunia aktif, komposit dalam ruang layar
+        self.clip_rounded_rect(x, y, w, h, corner);
+        let mask = self.state.mask.clone();
+        self.state.transform = Transform::identity();
+        self.state.mask = mask;
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear,
+                                  ..Default::default() };
+        self.pixmap.draw_pixmap(rect.x(), rect.y(), blurred.as_ref(), &paint,
+                                Transform::identity(), self.state.mask.as_ref());
+        self.restore();
+    }
+
     // --- kamera (v0.3) ---
     /// Terapkan kamera ke state saat ini (di dalam save/restore).
     pub fn camera(&mut self, cam: Camera) {
@@ -1563,10 +1761,14 @@ impl Canvas {
         if words.is_empty() { return None; }
         let space = self.text_width(" ", style.size);
         let max_w = style.max_width.unwrap_or(self.pixmap.width() as f32 * 0.86);
+        // Lebar slot diukur pada ukuran kata aktif (1.12x) untuk semua
+        // kata: kata aktif membesar di dalam slotnya sendiri, tidak
+        // menimpa tetangga, layout stabil (v0.3.5).
+        let slot_w = |c: &Canvas, text: &str| c.text_width(text, style.size * 1.12);
         let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
         let mut line_w = 0.0f32;
         for (i, word) in words.iter().enumerate() {
-            let ww = self.text_width(&word.text, style.size);
+            let ww = slot_w(self, &word.text);
             let add = if lines.last().unwrap().is_empty() { ww } else { ww + space };
             if line_w + add > max_w && !lines.last().unwrap().is_empty() {
                 lines.push(Vec::new());
@@ -1586,7 +1788,7 @@ impl Canvas {
         let active = words.iter().position(|w| t >= w.start && t < w.end);
         for (li, line) in lines.iter().enumerate() {
             let widths: Vec<f32> = line.iter()
-                .map(|&i| self.text_width(&words[i].text, style.size)).collect();
+                .map(|&i| slot_w(self, &words[i].text)).collect();
             let total: f32 = widths.iter().sum::<f32>()
                 + space * (line.len().saturating_sub(1)) as f32;
             let mut x = cx - total / 2.0;
@@ -1628,6 +1830,229 @@ pub fn caption_words(text: &str, start: f32, per_word: f32) -> Vec<CaptionWord> 
         end: start + (i + 1) as f32 * per_word,
     }).collect()
 }
+/// Satu cue caption (satu kalimat/blok subtitle) dengan kata bertiming.
+#[derive(Clone, Debug)]
+pub struct CaptionCue {
+    pub start: f32,
+    pub end: f32,
+    pub text: String,
+    pub words: Vec<CaptionWord>,
+}
+impl CaptionCue {
+    fn new(start: f32, end: f32, text: String) -> Self {
+        // Kata dibagi proporsional panjang karakter di dalam rentang cue:
+        // kata panjang dapat waktu lebih lama daripada kata pendek.
+        let parts: Vec<&str> = text.split_whitespace().collect();
+        let total: usize = parts.iter().map(|w| w.chars().count() + 1).sum();
+        let mut words = Vec::new();
+        let mut t = start;
+        for (i, w) in parts.iter().enumerate() {
+            let share = if total == 0 { 0.0 }
+                else { (w.chars().count() + 1) as f32 / total as f32 };
+            let wend = if i + 1 == parts.len() { end }
+                       else { t + (end - start) * share };
+            words.push(CaptionWord { text: w.to_string(), start: t, end: wend });
+            t = wend;
+        }
+        Self { start, end, text, words }
+    }
+}
+
+/// Cue yang aktif pada detik `t`, bila ada.
+pub fn caption_cue_at(cues: &[CaptionCue], t: f32) -> Option<&CaptionCue> {
+    cues.iter().find(|c| t >= c.start && t < c.end)
+}
+
+fn parse_srt_time(s: &str) -> Option<f32> {
+    // "HH:MM:SS,mmm" (koma atau titik)
+    let s = s.trim().replace(',', ".");
+    let mut it = s.split(':');
+    let h: f32 = it.next()?.parse().ok()?;
+    let m: f32 = it.next()?.parse().ok()?;
+    let sec: f32 = it.next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+fn strip_srt_tags(line: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in line.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Parse subtitle SRT (v0.3.5): blok bernomor, timing
+/// `HH:MM:SS,mmm --> HH:MM:SS,mmm`, teks multi-baris, tag HTML dibuang.
+/// Kata di dalam cue bertiming proporsional panjangnya; untuk timing
+/// per-kata yang persis dari ASR/TTS pakai `parse_word_timing_json`.
+pub fn parse_srt(content: &str) -> Result<Vec<CaptionCue>, String> {
+    let mut cues = Vec::new();
+    for block in content.replace("\r\n", "\n").split("\n\n") {
+        let lines: Vec<&str> = block.lines().filter(|l| !l.trim().is_empty()).collect();
+        let Some(ti) = lines.iter().position(|l| l.contains("-->")) else { continue };
+        let mut parts = lines[ti].splitn(2, "-->");
+        let start = parts.next().and_then(parse_srt_time)
+            .ok_or_else(|| format!("timing SRT tidak valid: {}", lines[ti]))?;
+        let end_str = parts.next().unwrap_or("").split_whitespace().next().unwrap_or("");
+        let end = parse_srt_time(end_str)
+            .ok_or_else(|| format!("timing SRT tidak valid: {}", lines[ti]))?;
+        let text = lines[ti + 1..].iter()
+            .map(|l| strip_srt_tags(l))
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>().join(" ");
+        if !text.is_empty() && end > start {
+            cues.push(CaptionCue::new(start, end, text));
+        }
+    }
+    if cues.is_empty() {
+        return Err("tidak ada cue SRT yang terbaca".to_string());
+    }
+    cues.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    Ok(cues)
+}
+
+/// Ambil field string JSON sederhana dari satu objek datar.
+fn json_string_field(obj: &str, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let pat = format!("\"{key}\"");
+        if let Some(pos) = obj.find(&pat) {
+            let rest = &obj[pos + pat.len()..];
+            let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+            let rest = rest.strip_prefix('"')?;
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '"' => return Some(out),
+                    '\\' => match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('u') => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            if let Some(c) = u32::from_str_radix(&hex, 16)
+                                .ok().and_then(char::from_u32) { out.push(c); }
+                        }
+                        Some(c) => out.push(c),
+                        None => return None,
+                    },
+                    _ => out.push(ch),
+                }
+            }
+        }
+    }
+    None
+}
+fn json_number_field(obj: &str, keys: &[&str]) -> Option<f32> {
+    for key in keys {
+        let pat = format!("\"{key}\"");
+        if let Some(pos) = obj.find(&pat) {
+            let rest = &obj[pos + pat.len()..];
+            let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+            let num: String = rest.chars()
+                .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))
+                .collect();
+            if let Ok(v) = num.parse::<f32>() { return Some(v); }
+        }
+    }
+    None
+}
+
+/// Parse word-timing JSON dari ASR/TTS (v0.3.5), tanpa dependensi serde.
+/// Bentuk yang diterima: array objek datar, atau `{"words": [...]}` /
+/// `{"segments": [{"words": [...]}]}`, dengan field teks `text`|`word`
+/// dan timing detik `start`/`end` (atau `start_time`/`end_time`), atau
+/// milidetik `start_ms`/`end_ms`. Hasil terurut menurut waktu mulai.
+pub fn parse_word_timing_json(content: &str) -> Result<Vec<CaptionWord>, String> {
+    let mut words = Vec::new();
+    // Pindai objek datar {...} tanpa nesting di dalamnya.
+    let bytes: Vec<char> = content.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == '{' {
+            let mut depth = 0;
+            let mut j = i;
+            let mut in_str = false;
+            let mut has_nested = false;
+            while j < bytes.len() {
+                match bytes[j] {
+                    '"' if j == 0 || bytes[j - 1] != '\\' => in_str = !in_str,
+                    '{' if !in_str => { depth += 1; if depth > 1 { has_nested = true; } }
+                    '}' if !in_str => { depth -= 1; if depth == 0 { break; } }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if j >= bytes.len() { break; }
+            if !has_nested {
+                let obj: String = bytes[i..=j].iter().collect();
+                if let Some(text) = json_string_field(&obj, &["text", "word"]) {
+                    let start = json_number_field(&obj, &["start", "start_time"])
+                        .or_else(|| json_number_field(&obj, &["start_ms"]).map(|v| v / 1000.0));
+                    let end = json_number_field(&obj, &["end", "end_time"])
+                        .or_else(|| json_number_field(&obj, &["end_ms"]).map(|v| v / 1000.0));
+                    if let (Some(start), Some(end)) = (start, end) {
+                        let text = text.trim().to_string();
+                        if !text.is_empty() && end > start {
+                            words.push(CaptionWord { text, start, end });
+                        }
+                    }
+                }
+            }
+            // Objek bersarang: masuk ke dalamnya, jangan lewati isinya.
+            i = if has_nested { i + 1 } else { j + 1 };
+        } else {
+            i += 1;
+        }
+    }
+    if words.is_empty() {
+        return Err("tidak ada word timing yang terbaca dari JSON".to_string());
+    }
+    words.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    Ok(words)
+}
+
+/// Kelompokkan kata bertiming jadi cue per kalimat (jeda > `gap` detik
+/// atau tanda akhir kalimat memutus cue) untuk karaoke per blok.
+pub fn caption_cues_from_words(words: &[CaptionWord], gap: f32) -> Vec<CaptionCue> {
+    let mut cues = Vec::new();
+    let mut cur: Vec<CaptionWord> = Vec::new();
+    for w in words {
+        let break_before = cur.last().map(|p: &CaptionWord| {
+            w.start - p.end > gap
+                || p.text.ends_with(['.', '!', '?'])
+        }).unwrap_or(false);
+        if break_before && !cur.is_empty() {
+            cues.push(cue_from_words(std::mem::take(&mut cur)));
+        }
+        cur.push(w.clone());
+    }
+    if !cur.is_empty() { cues.push(cue_from_words(cur)); }
+    cues
+}
+fn cue_from_words(words: Vec<CaptionWord>) -> CaptionCue {
+    let start = words.first().map(|w| w.start).unwrap_or(0.0);
+    let end = words.last().map(|w| w.end).unwrap_or(0.0);
+    let text = words.iter().map(|w| w.text.as_str())
+        .collect::<Vec<_>>().join(" ");
+    CaptionCue { start, end, text, words }
+}
+
+impl Canvas {
+    /// Gambar caption cue yang aktif pada detik `t` (dari SRT/JSON);
+    /// tidak menggambar apa pun di jeda antar-cue.
+    pub fn caption_at(&mut self, cues: &[CaptionCue], t: f32,
+                      cx: f32, cy: f32, style: &CaptionStyle) -> Option<usize> {
+        let cue = caption_cue_at(cues, t)?;
+        self.karaoke_caption(&cue.words, t, cx, cy, style)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CaptionStyle {
     pub size: f32,
@@ -2640,6 +3065,136 @@ mod tests {
         assert!(loud.opacity(0.4, 0.6) > quiet.opacity(0.4, 0.6));
         assert!((loud.bar(1) - 0.9).abs() < 1e-6);
         assert_eq!(smooth_levels(&wave, 3).len(), wave.len());
+    }
+
+    // --- v0.3.5 ---
+    #[test]
+    fn shadow_and_glow_follow_camera_zoom() {
+        // Tanpa kamera: shadow dx=20 dari lingkaran putih di (90,100).
+        // Dengan kamera zoom 2x berpusat di (100,100), bentuk yang sama
+        // di dunia (90,100) tampil di layar (80,100) radius 80, dan
+        // shadow dx dunia 20 harus jadi offset layar 40 (bukan 20):
+        // tepi kanan shadow mencapai ~80+80+40=200, jadi piksel (185,100)
+        // kena magenta; bila offset ruang layar, tepi hanya ~180 dan
+        // blur kecil tidak sampai 185 dengan kuat.
+        let mut c = test_canvas();
+        c.with_camera(Camera::new(100.0, 100.0, 2.0), |c| {
+            c.drop_shadow_circle(90.0, 100.0, 40.0, Fill::Solid(rgb(255, 255, 255)),
+                ShadowStyle { dx: 20.0, dy: 0.0, blur: 3.0,
+                              color: rgb(255, 0, 255), opacity: 0.95 });
+        });
+        let s = px(&c, 188, 100);
+        assert!(s[0] > 130 && s[1] < 170 && s[2] > 130,
+                "shadow ikut zoom kamera: {s:?}");
+        // blur_layer radius dunia ikut zoom: bentuk kecil di-zoom 2x,
+        // blur radius 10 dunia = 20 layar, alpha menyebar jauh.
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0, rgb(0, 0, 0));
+        c.with_camera(Camera::new(100.0, 100.0, 2.0), |c| {
+            c.blur_layer(10.0, |c| c.circle(100.0, 100.0, 6.0, rgb(255, 255, 255)));
+        });
+        let zoomed = px(&c, 140, 100)[0];
+        let mut c1 = test_canvas();
+        c1.rect_fill(0.0, 0.0, 200.0, 200.0, rgb(0, 0, 0));
+        c1.blur_layer(10.0, |c| c.circle(100.0, 100.0, 6.0, rgb(255, 255, 255)));
+        assert!(zoomed > px(&c1, 140, 100)[0] + 4,
+                "blur ikut zoom: zoom {zoomed} vs polos {:?}", px(&c1, 140, 100));
+    }
+
+    #[test]
+    fn gaussian_blur_quality_and_kovesi() {
+        // Kovesi: variansi total 3 kotak = sigma^2
+        for sigma in [2.0f32, 6.0, 12.0, 25.0] {
+            let sizes = kovesi_box_sizes(sigma);
+            let var: f32 = sizes.iter()
+                .map(|&w| ((w * w - 1) as f32) / 12.0).sum();
+            assert!((var.sqrt() - sigma).abs() < sigma * 0.06 + 0.15,
+                    "sigma {sigma}: kotak {sizes:?} var {var}");
+        }
+        // blur_pixmap (gaussian) lebih dekat ke referensi gaussian
+        // sigma sama daripada box3 lama pada pola tepi tajam.
+        let mut src = Pixmap::new(120, 120).unwrap();
+        src.fill(rgb(0, 0, 0));
+        tile_rect(&mut src, 60.0, 0.0, 60.0, 120.0, rgb(255, 255, 255));
+        tile_rect(&mut src, 20.0, 50.0, 25.0, 25.0, rgb(255, 80, 0));
+        let reference = blur_pixmap_gaussian(&src, 6.0);
+        let mse = |a: &Pixmap| -> f64 {
+            a.data().iter().zip(reference.data())
+                .map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>()
+                / a.data().len() as f64
+        };
+        let new_mse = mse(&blur_pixmap(&src, 6.0));
+        let old_mse = mse(&blur_pixmap_box3(&src, 6.0));
+        assert!(new_mse < old_mse * 0.25,
+                "gaussian jauh lebih akurat: baru {new_mse:.2} lama {old_mse:.2}");
+        // energi total terjaga (tidak ada banding truncasi)
+        let sum = |a: &Pixmap| a.data().iter().map(|&v| v as u64).sum::<u64>();
+        let (s0, s1) = (sum(&src), sum(&blur_pixmap(&src, 8.0)));
+        assert!((s0 as f64 - s1 as f64).abs() / s0 as f64 <= 0.02,
+                "energi blur terjaga {s0} -> {s1}");
+    }
+
+    #[test]
+    fn srt_and_word_timing_json_import() {
+        let srt = "1\n00:00:00,500 --> 00:00:02,500\nHalo <b>dunia</b> vox\nengine kita\n\n\
+                   2\n00:00:03,000 --> 00:00:04,000\nBaris kedua.\n";
+        let cues = parse_srt(srt).unwrap();
+        assert_eq!(cues.len(), 2);
+        assert!((cues[0].start - 0.5).abs() < 1e-6);
+        assert_eq!(cues[0].text, "Halo dunia vox engine kita");
+        assert_eq!(cues[0].words.len(), 5);
+        assert!((cues[0].words[4].end - 2.5).abs() < 1e-6);
+        assert!(caption_cue_at(&cues, 1.0).is_some());
+        assert!(caption_cue_at(&cues, 2.8).is_none(), "jeda antar-cue");
+        assert!(parse_srt("bukan srt").is_err());
+
+        let json = r#"{"words":[
+            {"text":"Halo","start":0.5,"end":0.9},
+            {"word":"dunia","start_ms":950,"end_ms":1400},
+            {"text":"vox.","start_time":1.45,"end_time":1.9},
+            {"text":"Lanjut","start":3.0,"end":3.4}]}"#;
+        let words = parse_word_timing_json(json).unwrap();
+        assert_eq!(words.len(), 4);
+        assert!((words[1].start - 0.95).abs() < 1e-4, "start_ms dikonversi");
+        let cues = caption_cues_from_words(&words, 0.6);
+        assert_eq!(cues.len(), 2, "titik + jeda memutus cue");
+        assert_eq!(cues[0].words.len(), 3);
+        // segments bersarang juga terbaca
+        let nested = r#"{"segments":[{"words":[
+            {"text":"satu","start":0.0,"end":0.4}]}]}"#;
+        assert_eq!(parse_word_timing_json(nested).unwrap().len(), 1);
+        assert!(parse_word_timing_json("{}").is_err());
+        // caption_at menggambar hanya saat cue aktif
+        let mut c = test_canvas();
+        let style = CaptionStyle { size: 26.0, ..Default::default() };
+        let cues = parse_srt(srt).unwrap();
+        assert!(c.caption_at(&cues, 1.0, 100.0, 100.0, &style).is_some());
+        assert!(c.caption_at(&cues, 2.8, 100.0, 100.0, &style).is_none());
+    }
+
+    #[test]
+    fn pattern_tile_from_file() {
+        let dir = std::env::temp_dir().join("vox-v035-pattern-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tile.png");
+        let mut img = image::RgbaImage::new(20, 20);
+        for (x, y, px_) in img.enumerate_pixels_mut() {
+            *px_ = if (x < 10) == (y < 10) {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 255, 255])
+            };
+        }
+        img.save(&path).unwrap();
+        let tile = load_pattern_tile(&path).unwrap();
+        assert_eq!((tile.width(), tile.height()), (20, 20));
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0, Fill::pattern(tile, 1.0, (0.0, 0.0)));
+        assert!(px(&c, 5, 5)[0] > 200, "tile file merah");
+        assert!(px(&c, 15, 5)[2] > 200, "tile file biru");
+        assert!(px(&c, 25, 5)[0] > 200, "tile file berulang");
+        assert!(Fill::pattern_file(&path, 1.0, (0.0, 0.0)).is_ok());
+        assert!(load_pattern_tile(Path::new("/tidak/ada/tile.png")).is_err());
     }
 
     #[test]
