@@ -160,6 +160,7 @@ pub struct Assets {
     images: HashMap<String, Arc<Pixmap>>,
     layers: HashMap<String, Arc<LayerImage>>,
     font: FontArc,
+    fonts: HashMap<String, FontArc>,
 }
 
 /// Layer full-canvas (mis. hasil VectorCraft) yang border transparannya
@@ -221,7 +222,7 @@ impl Assets {
         }
         let font_data = std::fs::read(font_path).expect("font tidak ditemukan");
         let font = FontArc::try_from_vec(font_data).expect("font tidak valid");
-        Self { dir: dir.to_path_buf(), images, layers: HashMap::new(), font }
+        Self { dir: dir.to_path_buf(), images, layers: HashMap::new(), font, fonts: HashMap::new() }
     }
     pub fn image(&self, name: &str) -> Arc<Pixmap> {
         self.images.get(name).unwrap_or_else(|| panic!("aset {name} belum dimuat")).clone()
@@ -255,6 +256,38 @@ impl Assets {
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+    /// Muat font tambahan bernama (v0.3): `canvas.with_font("serif", ...)`
+    /// memakainya; nama tak dikenal = fallback font utama, bukan panic.
+    pub fn add_font(&mut self, name: &str, path: &Path) -> Result<(), String> {
+        let f = load_font_file(path)?;
+        self.fonts.insert(name.to_string(), f);
+        Ok(())
+    }
+    pub fn font_named(&self, name: &str) -> Option<FontArc> {
+        self.fonts.get(name).cloned()
+    }
+}
+
+/// Muat font dari file dengan error jelas (bukan panic) — v0.3.
+pub fn load_font_file(path: &Path) -> Result<FontArc, String> {
+    let data = std::fs::read(path)
+        .map_err(|e| format!("font tidak terbaca {}: {e}", path.display()))?;
+    FontArc::try_from_vec(data)
+        .map_err(|_| format!("file bukan font valid: {}", path.display()))
+}
+
+/// Font sistem cadangan bila font utama gagal dimuat: coba daftar path
+/// umum (DejaVu/Liberation/Noto), kembalikan yang pertama berhasil.
+pub fn fallback_font() -> Option<FontArc> {
+    for p in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ] {
+        if let Ok(f) = load_font_file(Path::new(p)) { return Some(f); }
+    }
+    None
 }
 
 // ---------- Canvas ----------
@@ -276,6 +309,7 @@ struct CanvasState {
 pub struct Canvas {
     pub pixmap: Pixmap,
     font: FontArc,
+    fonts: HashMap<String, FontArc>,
     state: CanvasState,
     stack: Vec<CanvasState>,
 }
@@ -287,6 +321,7 @@ impl Canvas {
         Self {
             pixmap,
             font,
+            fonts: HashMap::new(),
             state: CanvasState { transform: Transform::identity(), mask: None, alpha: 1.0 },
             stack: Vec::new(),
         }
@@ -379,6 +414,12 @@ impl Canvas {
     }
 
     pub fn text_left(&mut self, x: f32, cy: f32, text: &str, size: f32, color: Color) {
+        // Di bawah transform kamera/grup (v0.3), raster teks ke pixmap lalu
+        // gambar bertransformasi; jalur identity lama tetap langsung (cepat).
+        if !is_identity(self.state.transform) {
+            self.draw_text_pixmap(x, cy, text, size, color, 0.0, color);
+            return;
+        }
         let scale = PxScale::from(size);
         let scaled = self.font.as_scaled(scale);
         let ascent = scaled.ascent();
@@ -542,6 +583,8 @@ pub enum Fill {
     Solid(Color),
     Linear { x1: f32, y1: f32, x2: f32, y2: f32, stops: Vec<(f32, Color)> },
     Radial { cx: f32, cy: f32, r: f32, stops: Vec<(f32, Color)> },
+    /// Tekstur/pattern tile berulang (v0.3).
+    Pattern(PatternFill),
 }
 impl From<Color> for Fill {
     fn from(c: Color) -> Self { Fill::Solid(c) }
@@ -553,7 +596,11 @@ impl Fill {
     pub fn radial(cx: f32, cy: f32, r: f32, stops: &[(f32, Color)]) -> Self {
         Fill::Radial { cx, cy, r, stops: stops.to_vec() }
     }
-    fn paint(&self, alpha: f32) -> Paint<'static> {
+    /// Pattern dari tile gambar (PNG aset / pixmap prosedural), berulang.
+    pub fn pattern(tile: Arc<Pixmap>, scale: f32, offset: (f32, f32)) -> Self {
+        Fill::Pattern(PatternFill::new(tile, scale, offset))
+    }
+    fn paint(&self, alpha: f32) -> Paint<'_> {
         let mut p = Paint::default();
         p.anti_alias = true;
         let stops = |stops: &[(f32, Color)]| -> Vec<GradientStop> {
@@ -572,6 +619,15 @@ impl Fill {
                     Point::from_xy(*cx, *cy), Point::from_xy(*cx, *cy), *r, stops(s),
                     SpreadMode::Pad, Transform::identity(),
                 ) { p.shader = shader; }
+            }
+            Fill::Pattern(pat) => {
+                let t = Transform::from_translate(pat.offset.0, pat.offset.1)
+                    .pre_concat(Transform::from_rotate(pat.rotation_deg))
+                    .pre_concat(Transform::from_scale(pat.scale, pat.scale));
+                p.shader = tiny_skia::Pattern::new(
+                    (*pat.tile).as_ref(), pat.repeat.spread(),
+                    tiny_skia::FilterQuality::Bilinear,
+                    (pat.opacity * alpha).clamp(0.0, 1.0), t);
             }
         }
         p
@@ -712,7 +768,8 @@ impl Canvas {
 
     // --- bentuk bebas: path & polygon, fill gradient + stroke ---
     pub fn fill_path(&mut self, path: &SkiaPath, fill: impl Into<Fill>) {
-        let paint = fill.into().paint(self.state.alpha);
+        let fill = fill.into();
+        let paint = fill.paint(self.state.alpha);
         self.pixmap.fill_path(path, &paint, FillRule::Winding, self.state.transform, self.state.mask.as_ref());
     }
     pub fn stroke_path(&mut self, path: &SkiaPath, style: &StrokeStyle) {
@@ -924,6 +981,21 @@ pub fn audio_waveform(path: &Path, buckets: usize) -> Vec<f32> {
 pub fn audio_spectrum(path: &Path, at_seconds: f32, bins: usize) -> Vec<f32> {
     let sr = 8000u32;
     let samples = decode_audio_mono(path, sr);
+    spectrum_from_samples(&samples, sr, at_seconds, bins)
+}
+
+/// Spektrum berkala sepanjang file dengan satu kali decode (v0.3) —
+/// untuk audio-reactive per frame tanpa menjalankan ffmpeg berulang.
+pub fn audio_spectrum_series(path: &Path, bins: usize, step_seconds: f32,
+                             count: usize) -> Vec<Vec<f32>> {
+    let sr = 8000u32;
+    let samples = decode_audio_mono(path, sr);
+    (0..count).map(|i| spectrum_from_samples(
+        &samples, sr, i as f32 * step_seconds, bins)).collect()
+}
+
+fn spectrum_from_samples(samples: &[f32], sr: u32, at_seconds: f32,
+                         bins: usize) -> Vec<f32> {
     let start = (at_seconds * sr as f32) as usize;
     let window = 1024usize;
     if start >= samples.len() { return vec![0.0; bins]; }
@@ -945,6 +1017,1101 @@ pub fn audio_spectrum(path: &Path, at_seconds: f32, bins: usize) -> Vec<f32> {
 }
 
 
+// ---------- API v0.3: pattern, lighting, blur/glow, warp, partikel,
+// kamera, teks outline/font, caption karaoke, transisi, audio-reactive,
+// preset ekspor. Semua aditif: primitif lama tidak berubah jalur cepatnya.
+
+fn is_identity(t: Transform) -> bool {
+    t.sx == 1.0 && t.sy == 1.0 && t.kx == 0.0 && t.ky == 0.0 && t.tx == 0.0 && t.ty == 0.0
+}
+
+/// Cara tile pattern diulang di luar batas tile-nya.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RepeatMode { Repeat, Mirror, Pad }
+impl RepeatMode {
+    fn spread(&self) -> SpreadMode {
+        match self {
+            RepeatMode::Repeat => SpreadMode::Repeat,
+            RepeatMode::Mirror => SpreadMode::Reflect,
+            RepeatMode::Pad => SpreadMode::Pad,
+        }
+    }
+}
+
+/// Isian tekstur: tile gambar berulang dengan skala/offset/rotasi.
+/// Pakai lewat `Fill::Pattern(...)` / `Fill::pattern(tile, scale, offset)`
+/// pada semua bentuk fill yang sudah ada (rect/rounded/polygon/elips/path).
+#[derive(Clone, Debug)]
+pub struct PatternFill {
+    pub tile: Arc<Pixmap>,
+    pub scale: f32,
+    pub offset: (f32, f32),
+    pub rotation_deg: f32,
+    pub opacity: f32,
+    pub repeat: RepeatMode,
+}
+impl PatternFill {
+    pub fn new(tile: Arc<Pixmap>, scale: f32, offset: (f32, f32)) -> Self {
+        Self { tile, scale: scale.max(0.01), offset, rotation_deg: 0.0,
+               opacity: 1.0, repeat: RepeatMode::Repeat }
+    }
+    pub fn rotated(mut self, deg: f32) -> Self { self.rotation_deg = deg; self }
+    pub fn opacity(mut self, o: f32) -> Self { self.opacity = o.clamp(0.0, 1.0); self }
+    pub fn repeat(mut self, r: RepeatMode) -> Self { self.repeat = r; self }
+}
+
+fn tile_pixmap(w: u32, h: u32, bg: Color) -> Pixmap {
+    let mut pm = Pixmap::new(w.max(1), h.max(1)).expect("tile pattern");
+    pm.fill(bg);
+    pm
+}
+fn tile_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    if let Some(r) = Rect::from_xywh(x, y, w, h) {
+        let mut p = Paint::default();
+        p.set_color(color);
+        pm.fill_rect(r, &p, Transform::identity(), None);
+    }
+}
+/// Tile papan catur prosedural (tanpa aset file).
+pub fn pattern_checker(c1: Color, c2: Color, cell: u32) -> Arc<Pixmap> {
+    let mut pm = tile_pixmap(cell * 2, cell * 2, c1);
+    tile_rect(&mut pm, cell as f32, 0.0, cell as f32, cell as f32, c2);
+    tile_rect(&mut pm, 0.0, cell as f32, cell as f32, cell as f32, c2);
+    Arc::new(pm)
+}
+/// Tile titik-titik (polka) prosedural.
+pub fn pattern_dots(bg: Color, dot: Color, radius: f32, spacing: u32) -> Arc<Pixmap> {
+    let mut pm = tile_pixmap(spacing, spacing, bg);
+    let s = spacing as f32;
+    for (cx, cy) in [(0.0, 0.0), (s, 0.0), (0.0, s), (s, s), (s / 2.0, s / 2.0)] {
+        if let Some(path) = ellipse_path(cx, cy, radius, radius) {
+            let mut p = Paint::default();
+            p.set_color(dot);
+            p.anti_alias = true;
+            pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+    Arc::new(pm)
+}
+/// Tile garis-garis vertikal; miringkan lewat `PatternFill::rotated`.
+pub fn pattern_stripes(c1: Color, c2: Color, stripe_w: u32) -> Arc<Pixmap> {
+    let mut pm = tile_pixmap(stripe_w * 2, stripe_w * 2, c1);
+    tile_rect(&mut pm, stripe_w as f32, 0.0, stripe_w as f32, (stripe_w * 2) as f32, c2);
+    Arc::new(pm)
+}
+
+/// Blur kotak 3 pass (aproksimasi gaussian) pada pixmap premultiplied.
+/// Radius dalam piksel; radius <= 0.5 mengembalikan salinan apa adanya.
+pub fn blur_pixmap(src: &Pixmap, radius: f32) -> Pixmap {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let mut cur = src.data().to_vec();
+    let r = radius.round() as i32;
+    if r < 1 || w == 0 || h == 0 {
+        let mut pm = Pixmap::new(src.width(), src.height()).expect("blur");
+        pm.data_mut().copy_from_slice(&cur);
+        return pm;
+    }
+    let mut tmp = vec![0u8; cur.len()];
+    let div = 2 * r + 1;
+    for _ in 0..3 {
+        for y in 0..h {
+            let row = y * w * 4;
+            let mut acc = [0i32; 4];
+            for x in -r..=r {
+                let i = row + x.clamp(0, w as i32 - 1) as usize * 4;
+                for ch in 0..4 { acc[ch] += cur[i + ch] as i32; }
+            }
+            for x in 0..w {
+                let i = row + x * 4;
+                for ch in 0..4 { tmp[i + ch] = (acc[ch] / div) as u8; }
+                let out_i = row + (x as i32 - r).clamp(0, w as i32 - 1) as usize * 4;
+                let in_i = row + (x as i32 + r + 1).clamp(0, w as i32 - 1) as usize * 4;
+                for ch in 0..4 {
+                    acc[ch] += cur[in_i + ch] as i32 - cur[out_i + ch] as i32;
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut tmp);
+        for x in 0..w {
+            let mut acc = [0i32; 4];
+            for y in -r..=r {
+                let i = (y.clamp(0, h as i32 - 1) as usize * w + x) * 4;
+                for ch in 0..4 { acc[ch] += cur[i + ch] as i32; }
+            }
+            for y in 0..h {
+                let i = (y * w + x) * 4;
+                for ch in 0..4 { tmp[i + ch] = (acc[ch] / div) as u8; }
+                let out_i = ((y as i32 - r).clamp(0, h as i32 - 1) as usize * w + x) * 4;
+                let in_i = ((y as i32 + r + 1).clamp(0, h as i32 - 1) as usize * w + x) * 4;
+                for ch in 0..4 {
+                    acc[ch] += cur[in_i + ch] as i32 - cur[out_i + ch] as i32;
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut tmp);
+    }
+    let mut pm = Pixmap::new(src.width(), src.height()).expect("blur");
+    pm.data_mut().copy_from_slice(&cur);
+    pm
+}
+
+/// Recolor alpha pixmap menjadi warna solid (untuk shadow/glow berwarna).
+fn tint_alpha(src: &Pixmap, color: Color, opacity: f32) -> Pixmap {
+    let mut pm = Pixmap::new(src.width(), src.height()).expect("tint");
+    let (r, g, b) = (color.red(), color.green(), color.blue());
+    for (dst, s) in pm.data_mut().chunks_exact_mut(4).zip(src.data().chunks_exact(4)) {
+        let a = s[3] as f32 / 255.0 * color.alpha() * opacity;
+        dst[0] = (r * a * 255.0) as u8;
+        dst[1] = (g * a * 255.0) as u8;
+        dst[2] = (b * a * 255.0) as u8;
+        dst[3] = (a * 255.0) as u8;
+    }
+    pm
+}
+
+/// Gaya bayangan jatuh berwarna (drop shadow).
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowStyle {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub color: Color,
+    pub opacity: f32,
+}
+impl ShadowStyle {
+    pub fn new(dx: f32, dy: f32, blur: f32, color: Color) -> Self {
+        Self { dx, dy, blur, color, opacity: 0.55 }
+    }
+}
+
+/// Kamera 2D per adegan: titik dunia (x, y) jadi pusat layar, zoom + rotasi.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+    pub rotation_deg: f32,
+}
+impl Camera {
+    pub fn new(x: f32, y: f32, zoom: f32) -> Self {
+        Self { x, y, zoom: zoom.max(0.01), rotation_deg: 0.0 }
+    }
+    pub fn identity(w: f32, h: f32) -> Self { Self::new(w / 2.0, h / 2.0, 1.0) }
+    pub fn lerp(a: Camera, b: Camera, t: f32) -> Camera {
+        let t = clamp01(t);
+        Camera {
+            x: a.x + (b.x - a.x) * t,
+            y: a.y + (b.y - a.y) * t,
+            // zoom diinterpolasi logaritmik agar terasa merata
+            zoom: (a.zoom.ln() + (b.zoom.ln() - a.zoom.ln()) * t).exp(),
+            rotation_deg: a.rotation_deg + (b.rotation_deg - a.rotation_deg) * t,
+        }
+    }
+}
+/// Gerak kamera dengan easing dari detik `start` selama `dur` detik.
+pub fn camera_move(from: Camera, to: Camera, t: f32, start: f32, dur: f32,
+                   ease: fn(f32) -> f32) -> Camera {
+    Camera::lerp(from, to, ease(progress(t, start, dur)))
+}
+
+impl Canvas {
+    fn offscreen(&self, draw: impl FnOnce(&mut Canvas)) -> Pixmap {
+        let mut c = Canvas::new(self.pixmap.width(), self.pixmap.height(),
+                                rgba(0, 0, 0, 0), self.font.clone());
+        c.fonts = self.fonts.clone();
+        c.state = self.state.clone();
+        draw(&mut c);
+        c.pixmap
+    }
+    /// Crop pixmap ke bbox alpha>0 plus padding; kembalikan (crop, x, y).
+    /// Efek blur/glow/shadow hanya memproses area berisi, bukan full-screen.
+    fn crop_to_alpha(pm: &Pixmap, pad: i32) -> Option<(Pixmap, i32, i32)> {
+        let (w, h) = (pm.width() as i32, pm.height() as i32);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, -1i32, -1i32);
+        for y in 0..h {
+            let row = (y * w * 4) as usize;
+            for x in 0..w {
+                if pm.data()[row + (x * 4 + 3) as usize] > 0 {
+                    min_x = min_x.min(x); max_x = max_x.max(x);
+                    min_y = min_y.min(y); max_y = max_y.max(y);
+                }
+            }
+        }
+        if max_x < 0 { return None; }
+        let x0 = (min_x - pad).max(0);
+        let y0 = (min_y - pad).max(0);
+        let x1 = (max_x + pad).min(w - 1);
+        let y1 = (max_y + pad).min(h - 1);
+        let rect = tiny_skia::IntRect::from_xywh(
+            x0, y0, (x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32)?;
+        pm.clone_rect(rect).map(|crop| (crop, x0, y0))
+    }
+    fn composite(&mut self, pm: &Pixmap, dx: f32, dy: f32, opacity: f32) {
+        let paint = PixmapPaint {
+            opacity: opacity.clamp(0.0, 1.0),
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..Default::default()
+        };
+        self.pixmap.draw_pixmap(0, 0, pm.as_ref(), &paint,
+                                Transform::from_translate(dx, dy), self.state.mask.as_ref());
+    }
+
+    // --- font bernama + teks outline (v0.3) ---
+    pub fn add_font(&mut self, name: &str, font: FontArc) {
+        self.fonts.insert(name.to_string(), font);
+    }
+    /// Gambar dengan font bernama; nama tak dikenal memakai font aktif
+    /// sebagai fallback (tetap menggambar) dan mengembalikan `false`.
+    pub fn with_font(&mut self, name: &str, draw: impl FnOnce(&mut Canvas)) -> bool {
+        match self.fonts.get(name).cloned() {
+            Some(f) => {
+                let old = std::mem::replace(&mut self.font, f);
+                draw(self);
+                self.font = old;
+                true
+            }
+            None => { draw(self); false }
+        }
+    }
+
+    fn text_pixmap(&self, text: &str, size: f32, fill: Color,
+                   outline_w: f32, outline_color: Color) -> (Pixmap, f32) {
+        let scale = PxScale::from(size);
+        let scaled = self.font.as_scaled(scale);
+        let pad = outline_w.ceil() + 2.0;
+        let w = (self.text_width(text, size) + pad * 2.0).ceil().max(1.0) as u32;
+        let h = (size * 1.7 + pad * 2.0).ceil().max(1.0) as u32;
+        let baseline = pad + scaled.ascent();
+        let mut cov = vec![0f32; (w * h) as usize];
+        let mut pen_x = pad;
+        for ch in text.chars() {
+            let gid = self.font.glyph_id(ch);
+            let advance = scaled.h_advance(gid);
+            let glyph: Glyph = gid.with_scale_and_position(
+                scale, ab_glyph::point(pen_x, baseline));
+            if let Some(outlined) = self.font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|gx, gy, coverage| {
+                    let px = bounds.min.x as i32 + gx as i32;
+                    let py = bounds.min.y as i32 + gy as i32;
+                    if px >= 0 && py >= 0 && px < w as i32 && py < h as i32 {
+                        let i = (py * w as i32 + px) as usize;
+                        cov[i] = cov[i].max(coverage);
+                    }
+                });
+            }
+            pen_x += advance;
+        }
+        // dilasi coverage untuk outline
+        let mut ocov = cov.clone();
+        if outline_w > 0.0 {
+            let r = outline_w.ceil() as i32;
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    let c = cov[(y * w as i32 + x) as usize];
+                    if c <= 0.0 { continue; }
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if (dx * dx + dy * dy) as f32 > outline_w * outline_w + 0.5 {
+                                continue;
+                            }
+                            let (nx, ny) = (x + dx, y + dy);
+                            if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 {
+                                let i = (ny * w as i32 + nx) as usize;
+                                ocov[i] = ocov[i].max(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut pm = Pixmap::new(w, h).expect("teks pixmap");
+        for (i, dst) in pm.data_mut().chunks_exact_mut(4).enumerate() {
+            let oa = ocov[i] * outline_color.alpha();
+            let fa = cov[i] * fill.alpha();
+            // outline dulu, fill di atasnya (premultiplied)
+            let mut px = [
+                outline_color.red() * oa,
+                outline_color.green() * oa,
+                outline_color.blue() * oa,
+                oa,
+            ];
+            px[0] = fill.red() * fa + px[0] * (1.0 - fa);
+            px[1] = fill.green() * fa + px[1] * (1.0 - fa);
+            px[2] = fill.blue() * fa + px[2] * (1.0 - fa);
+            px[3] = fa + px[3] * (1.0 - fa);
+            dst[0] = (px[0] * 255.0) as u8;
+            dst[1] = (px[1] * 255.0) as u8;
+            dst[2] = (px[2] * 255.0) as u8;
+            dst[3] = (px[3] * 255.0) as u8;
+        }
+        (pm, pad)
+    }
+
+    fn draw_text_pixmap(&mut self, x: f32, cy: f32, text: &str, size: f32,
+                        fill: Color, outline_w: f32, outline_color: Color) {
+        let (pm, pad) = self.text_pixmap(text, size, fill, outline_w, outline_color);
+        let scaled = self.font.as_scaled(PxScale::from(size));
+        let baseline = cy + (scaled.ascent() + scaled.descent()) / 2.0;
+        let top = baseline - (pad + scaled.ascent());
+        let transform = self.state.transform
+            .pre_concat(Transform::from_translate(x - pad, top));
+        let paint = PixmapPaint {
+            opacity: self.state.alpha.clamp(0.0, 1.0),
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..Default::default()
+        };
+        self.pixmap.draw_pixmap(0, 0, pm.as_ref(), &paint, transform,
+                                self.state.mask.as_ref());
+    }
+
+    /// Teks rata kiri dengan outline (stroke) — untuk caption/judul di atas
+    /// latar ramai. `outline_w` dalam piksel pada ukuran font ini.
+    pub fn text_left_styled(&mut self, x: f32, cy: f32, text: &str, size: f32,
+                            fill: Color, outline_w: f32, outline_color: Color) {
+        if outline_w <= 0.0 && is_identity(self.state.transform) {
+            self.text_left(x, cy, text, size, fill);
+        } else {
+            self.draw_text_pixmap(x, cy, text, size, fill, outline_w, outline_color);
+        }
+    }
+    /// Teks rata tengah dengan outline.
+    pub fn text_center_styled(&mut self, cx: f32, cy: f32, text: &str, size: f32,
+                              fill: Color, outline_w: f32, outline_color: Color) {
+        let w = self.text_width(text, size);
+        self.text_left_styled(cx - w / 2.0, cy, text, size, fill,
+                              outline_w, outline_color);
+    }
+
+    // --- bayangan & lighting 2D (v0.3) ---
+    /// Gambar `draw` dengan drop shadow berwarna di belakangnya.
+    /// Shadow dirender di ruang layar (offset tidak ikut zoom kamera).
+    pub fn with_shadow(&mut self, style: ShadowStyle, draw: impl Fn(&mut Canvas)) {
+        let layer = self.offscreen(|c| draw(c));
+        if let Some((crop, cx, cy)) =
+            Self::crop_to_alpha(&layer, (style.blur * 2.0).ceil() as i32 + 2) {
+            let shadow = blur_pixmap(
+                &tint_alpha(&crop, style.color, style.opacity), style.blur);
+            self.composite(&shadow, cx as f32 + style.dx, cy as f32 + style.dy, 1.0);
+        }
+        draw(self);
+    }
+    pub fn drop_shadow_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32,
+                                    r: f32, fill: Fill, style: ShadowStyle) {
+        self.with_shadow(style, |c| c.rounded_rect_fill(x, y, w, h, r, fill.clone()));
+    }
+    pub fn drop_shadow_circle(&mut self, cx: f32, cy: f32, r: f32,
+                              fill: Fill, style: ShadowStyle) {
+        self.with_shadow(style, |c| c.ellipse_fill(cx, cy, r, r, 0.0, fill.clone()));
+    }
+    /// Inner glow: cahaya merembes dari tepi dalam rounded rect.
+    pub fn inner_glow_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32,
+                                   r: f32, color: Color, strength: f32) {
+        self.save();
+        self.clip_rounded_rect(x, y, w, h, r);
+        for i in 0..7 {
+            let inset = i as f32 * 4.0;
+            let a = (strength * (1.0 - i as f32 / 7.0) * 90.0) as u8;
+            if a == 0 { continue; }
+            let c = rgba((color.red() * 255.0) as u8, (color.green() * 255.0) as u8,
+                         (color.blue() * 255.0) as u8, a);
+            self.rounded_rect_stroke(x + inset, y + inset, w - inset * 2.0,
+                                     h - inset * 2.0, (r - inset).max(0.0),
+                                     &StrokeStyle::new(7.0, c));
+        }
+        self.restore();
+    }
+    /// Highlight glossy elips (pantulan cahaya di permukaan bentuk).
+    pub fn highlight_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32,
+                             rotate_deg: f32, alpha: f32) {
+        self.ellipse_fill(cx, cy, rx, ry, rotate_deg,
+            Fill::radial(cx, cy, rx.max(ry), &[
+                (0.0, rgba(255, 255, 255, (alpha.clamp(0.0, 1.0) * 255.0) as u8)),
+                (1.0, rgba(255, 255, 255, 0)),
+            ]));
+    }
+    /// Cahaya radial aditif (blend Screen): menerangi area sekitar titik.
+    pub fn radial_light(&mut self, cx: f32, cy: f32, r: f32, color: Color,
+                        intensity: f32) {
+        let Some(path) = ellipse_path(cx, cy, r, r) else { return };
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.blend_mode = tiny_skia::BlendMode::Screen;
+        let a = (intensity.clamp(0.0, 1.0) * color.alpha() * self.state.alpha * 255.0) as u8;
+        let (r8, g8, b8) = ((color.red() * 255.0) as u8, (color.green() * 255.0) as u8,
+                            (color.blue() * 255.0) as u8);
+        let c = rgba(r8, g8, b8, a);
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx, cy), Point::from_xy(cx, cy), r,
+            vec![GradientStop::new(0.0, c),
+                 GradientStop::new(1.0, rgba(r8, g8, b8, 0))],
+            SpreadMode::Pad, Transform::identity(),
+        ) { paint.shader = shader; }
+        self.pixmap.fill_path(&path, &paint, FillRule::Winding,
+                              self.state.transform, self.state.mask.as_ref());
+    }
+    /// Vignette layar penuh (mengabaikan kamera): tepi digelapkan/diwarnai.
+    pub fn vignette(&mut self, strength: f32, color: Color) {
+        let (w, h) = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        self.save();
+        self.state.transform = Transform::identity();
+        self.state.mask = None;
+        self.state.alpha = 1.0;
+        let a = (strength.clamp(0.0, 1.0) * color.alpha() * 255.0) as u8;
+        let (r8, g8, b8) = ((color.red() * 255.0) as u8, (color.green() * 255.0) as u8,
+                            (color.blue() * 255.0) as u8);
+        let edge = rgba(r8, g8, b8, a);
+        let clear = rgba(r8, g8, b8, 0);
+        self.rect_fill(0.0, 0.0, w, h,
+            Fill::radial(w / 2.0, h / 2.0, (w * w + h * h).sqrt() / 2.0,
+                         &[(0.45, clear), (1.0, edge)]));
+        self.restore();
+    }
+
+    // --- blur & glow (v0.3) ---
+    /// Gambar layer lalu blur hasilnya (gaussian aproksimasi) sebelum
+    /// dikomposit — untuk latar lembut / depth-of-field sederhana.
+    pub fn blur_layer(&mut self, radius: f32, draw: impl FnOnce(&mut Canvas)) {
+        let layer = self.offscreen(draw);
+        if let Some((crop, cx, cy)) =
+            Self::crop_to_alpha(&layer, (radius * 2.0).ceil() as i32 + 2) {
+            let blurred = blur_pixmap(&crop, radius);
+            self.composite(&blurred, cx as f32, cy as f32, 1.0);
+        }
+    }
+    /// Glow neon: halo warna dari bentuk `draw`, lalu bentuknya sendiri.
+    pub fn glow(&mut self, color: Color, radius: f32, strength: f32,
+                draw: impl Fn(&mut Canvas)) {
+        let layer = self.offscreen(|c| draw(c));
+        let Some((crop, cx, cy)) =
+            Self::crop_to_alpha(&layer, (radius * 2.0).ceil() as i32 + 2) else {
+            draw(self);
+            return;
+        };
+        let mut tinted = tint_alpha(&crop, color, 1.0);
+        for px in tinted.data_mut().chunks_exact_mut(4) {
+            let a = px[3] as f32 / 255.0;
+            if a > 0.0 {
+                let boost = a.sqrt() / a;
+                px[0] = (px[0] as f32 * boost).min(255.0) as u8;
+                px[1] = (px[1] as f32 * boost).min(255.0) as u8;
+                px[2] = (px[2] as f32 * boost).min(255.0) as u8;
+                px[3] = (a.sqrt() * 255.0) as u8;
+            }
+        }
+        let mut halo = blur_pixmap(&tinted, radius);
+        // kurva alpha pasca-blur: ekor halo yang sangat tipis tetap terlihat
+        for px in halo.data_mut().chunks_exact_mut(4) {
+            let a = px[3] as f32 / 255.0;
+            if a > 0.0 && a < 1.0 {
+                let boost = a.powf(0.55) / a;
+                px[0] = (px[0] as f32 * boost).min(255.0) as u8;
+                px[1] = (px[1] as f32 * boost).min(255.0) as u8;
+                px[2] = (px[2] as f32 * boost).min(255.0) as u8;
+                px[3] = (a.powf(0.55) * 255.0) as u8;
+            }
+        }
+        let passes = strength.ceil().max(1.0) as i32;
+        for i in 0..passes {
+            let o = if i == passes - 1 { strength - (passes - 1) as f32 } else { 1.0 };
+            self.composite(&halo, cx as f32, cy as f32, o.clamp(0.0, 1.0));
+        }
+        draw(self);
+    }
+    /// Blur area yang sudah tergambar (frosted glass di bawah panel).
+    /// Ruang layar: panggil sebelum transform kamera / sesudah restore.
+    pub fn blur_region(&mut self, x: f32, y: f32, w: f32, h: f32,
+                       radius: f32, corner: f32) {
+        let rect = tiny_skia::IntRect::from_xywh(
+            x.max(0.0) as i32, y.max(0.0) as i32, w.max(0.0) as u32, h.max(0.0) as u32);
+        let Some(rect) = rect else { return };
+        let Some(crop) = self.pixmap.clone_rect(rect) else { return };
+        let blurred = blur_pixmap(&crop, radius);
+        self.save();
+        self.state.transform = Transform::identity();
+        self.state.mask = None;
+        self.clip_rounded_rect(x, y, w, h, corner);
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear,
+                                  ..Default::default() };
+        self.pixmap.draw_pixmap(x as i32, y as i32, blurred.as_ref(), &paint,
+                                Transform::identity(), self.state.mask.as_ref());
+        self.restore();
+    }
+
+    // --- kamera (v0.3) ---
+    /// Terapkan kamera ke state saat ini (di dalam save/restore).
+    pub fn camera(&mut self, cam: Camera) {
+        let (w, h) = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        self.translate(w / 2.0, h / 2.0);
+        self.scale(cam.zoom, cam.zoom);
+        self.rotate_deg(cam.rotation_deg);
+        self.translate(-cam.x, -cam.y);
+    }
+    pub fn with_camera(&mut self, cam: Camera, draw: impl FnOnce(&mut Canvas)) {
+        self.save();
+        self.camera(cam);
+        draw(self);
+        self.restore();
+    }
+
+    // --- caption karaoke kata-per-kata (v0.3) ---
+    /// Caption dengan kata aktif disorot (chip + membesar), wrap otomatis,
+    /// dan (bila `respect_safe_zone`) blok teks dijepit ke zona aman UI.
+    /// Mengembalikan indeks kata aktif pada detik `t`.
+    pub fn karaoke_caption(&mut self, words: &[CaptionWord], t: f32,
+                           cx: f32, cy: f32, style: &CaptionStyle) -> Option<usize> {
+        if words.is_empty() { return None; }
+        let space = self.text_width(" ", style.size);
+        let max_w = style.max_width.unwrap_or(self.pixmap.width() as f32 * 0.86);
+        let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut line_w = 0.0f32;
+        for (i, word) in words.iter().enumerate() {
+            let ww = self.text_width(&word.text, style.size);
+            let add = if lines.last().unwrap().is_empty() { ww } else { ww + space };
+            if line_w + add > max_w && !lines.last().unwrap().is_empty() {
+                lines.push(Vec::new());
+                line_w = ww;
+            } else {
+                line_w += add;
+            }
+            lines.last_mut().unwrap().push(i);
+        }
+        let line_h = style.size * style.line_gap;
+        let block_h = line_h * lines.len() as f32;
+        let mut top = cy - block_h / 2.0;
+        if style.respect_safe_zone {
+            let (_, sy, _, sh) = safe_zone(self.pixmap.width(), self.pixmap.height());
+            top = top.clamp(sy, (sy + sh - block_h).max(sy));
+        }
+        let active = words.iter().position(|w| t >= w.start && t < w.end);
+        for (li, line) in lines.iter().enumerate() {
+            let widths: Vec<f32> = line.iter()
+                .map(|&i| self.text_width(&words[i].text, style.size)).collect();
+            let total: f32 = widths.iter().sum::<f32>()
+                + space * (line.len().saturating_sub(1)) as f32;
+            let mut x = cx - total / 2.0;
+            let y = top + line_h * (li as f32 + 0.5);
+            for (k, &i) in line.iter().enumerate() {
+                let is_active = active == Some(i);
+                if is_active {
+                    if let Some(chip) = style.chip {
+                        let pad_x = style.size * 0.22;
+                        self.rounded_rect_fill(x - pad_x, y - style.size * 0.72,
+                            widths[k] + pad_x * 2.0, style.size * 1.44,
+                            style.size * 0.32, chip);
+                    }
+                }
+                let size = if is_active { style.size * 1.12 } else { style.size };
+                let color = if is_active { style.active } else { style.inactive };
+                self.text_center_styled(x + widths[k] / 2.0, y, &words[i].text,
+                                        size, color, style.outline_w,
+                                        style.outline_color);
+                x += widths[k] + space;
+            }
+        }
+        active
+    }
+}
+
+/// Satu kata caption dengan timing detik.
+#[derive(Clone, Debug)]
+pub struct CaptionWord {
+    pub text: String,
+    pub start: f32,
+    pub end: f32,
+}
+/// Bagi kalimat jadi kata bertiming rata mulai detik `start`.
+pub fn caption_words(text: &str, start: f32, per_word: f32) -> Vec<CaptionWord> {
+    text.split_whitespace().enumerate().map(|(i, w)| CaptionWord {
+        text: w.to_string(),
+        start: start + i as f32 * per_word,
+        end: start + (i + 1) as f32 * per_word,
+    }).collect()
+}
+#[derive(Clone, Debug)]
+pub struct CaptionStyle {
+    pub size: f32,
+    pub active: Color,
+    pub inactive: Color,
+    pub outline_w: f32,
+    pub outline_color: Color,
+    pub chip: Option<Color>,
+    pub max_width: Option<f32>,
+    pub respect_safe_zone: bool,
+    pub line_gap: f32,
+}
+impl Default for CaptionStyle {
+    fn default() -> Self {
+        Self {
+            size: 54.0,
+            active: rgb(20, 20, 30),
+            inactive: rgb(255, 255, 255),
+            outline_w: 5.0,
+            outline_color: rgba(0, 0, 0, 200),
+            chip: Some(rgb(255, 210, 60)),
+            max_width: None,
+            respect_safe_zone: true,
+            line_gap: 1.35,
+        }
+    }
+}
+/// Zona aman UI (x, y, w, h): area yang tidak tertutup tombol/caption
+/// platform. Vertikal (Shorts/Reels): atas 11%, bawah 18%, kanan 13%.
+pub fn safe_zone(w: u32, h: u32) -> (f32, f32, f32, f32) {
+    let (w, h) = (w as f32, h as f32);
+    if h > w {
+        (w * 0.06, h * 0.11, w * (1.0 - 0.06 - 0.13), h * (1.0 - 0.11 - 0.18))
+    } else {
+        (w * 0.05, h * 0.06, w * 0.90, h * 0.88)
+    }
+}
+
+/// Grid titik kontrol mesh warp: posisi ternormalisasi 0..1 yang sudah
+/// terdisplace, row-major (cols+1) x (rows+1) titik.
+#[derive(Clone, Debug)]
+pub struct MeshWarp {
+    pub cols: usize,
+    pub rows: usize,
+    pub points: Vec<(f32, f32)>,
+}
+impl MeshWarp {
+    pub fn identity(cols: usize, rows: usize) -> Self {
+        let mut points = Vec::new();
+        for j in 0..=rows {
+            for i in 0..=cols {
+                points.push((i as f32 / cols as f32, j as f32 / rows as f32));
+            }
+        }
+        Self { cols, rows, points }
+    }
+    /// Gelombang bendera/air: displace y sinusoidal menurut x + fase,
+    /// amplitudo membesar ke kanan (tepi kiri tertambat).
+    pub fn wave(cols: usize, rows: usize, amp: f32, phase: f32) -> Self {
+        let mut m = Self::identity(cols, rows);
+        for p in &mut m.points {
+            p.1 += amp * p.0 * (p.0 * std::f32::consts::TAU * 1.25 + phase).sin();
+            p.0 += amp * 0.3 * (p.1 * std::f32::consts::PI + phase).sin() * p.0;
+        }
+        m
+    }
+    pub fn point(&self, i: usize, j: usize) -> (f32, f32) {
+        self.points[j * (self.cols + 1) + i]
+    }
+}
+
+fn affine_from_triangles(src: [(f32, f32); 3], dst: [(f32, f32); 3]) -> Option<Transform> {
+    let (x0, y0) = src[0];
+    let (dx1, dy1) = (src[1].0 - x0, src[1].1 - y0);
+    let (dx2, dy2) = (src[2].0 - x0, src[2].1 - y0);
+    let det = dx1 * dy2 - dx2 * dy1;
+    if det.abs() < 1e-6 { return None; }
+    let (ux1, uy1) = (dst[1].0 - dst[0].0, dst[1].1 - dst[0].1);
+    let (ux2, uy2) = (dst[2].0 - dst[0].0, dst[2].1 - dst[0].1);
+    let a = (ux1 * dy2 - ux2 * dy1) / det;
+    let c = (ux2 * dx1 - ux1 * dx2) / det;
+    let b = (uy1 * dy2 - uy2 * dy1) / det;
+    let d = (uy2 * dx1 - uy1 * dx2) / det;
+    Some(Transform::from_row(a, b, c, d,
+                             dst[0].0 - a * x0 - c * y0,
+                             dst[0].1 - b * x0 - d * y0))
+}
+
+impl Canvas {
+    fn mesh_warp_manual(&mut self, img: &Pixmap, x: f32, y: f32,
+                        w: f32, h: f32, mesh: &MeshWarp, opacity: f32) {
+        let (iw, ih) = (img.width() as f32, img.height() as f32);
+        let (pw, ph) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
+        let alpha = (opacity * self.state.alpha).clamp(0.0, 1.0);
+        let dst = |i: usize, j: usize| {
+            let p = mesh.point(i, j);
+            (x + p.0 * w, y + p.1 * h)
+        };
+        let src = |i: usize, j: usize| {
+            (i as f32 / mesh.cols as f32 * (iw - 1.0),
+             j as f32 / mesh.rows as f32 * (ih - 1.0))
+        };
+        let sample = |u: f32, v: f32| -> [f32; 4] {
+            let u = u.clamp(0.0, iw - 1.0);
+            let v = v.clamp(0.0, ih - 1.0);
+            let (x0, y0) = (u.floor() as i32, v.floor() as i32);
+            let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+            let mut out = [0f32; 4];
+            for (dx, dy, wt) in [(0, 0, (1.0 - fx) * (1.0 - fy)),
+                                 (1, 0, fx * (1.0 - fy)),
+                                 (0, 1, (1.0 - fx) * fy),
+                                 (1, 1, fx * fy)] {
+                let sx = (x0 + dx).clamp(0, iw as i32 - 1) as usize;
+                let sy = (y0 + dy).clamp(0, ih as i32 - 1) as usize;
+                let i = (sy * iw as usize + sx) * 4;
+                for ch in 0..4 {
+                    out[ch] += img.data()[i + ch] as f32 * wt;
+                }
+            }
+            out
+        };
+        for j in 0..mesh.rows {
+            for i in 0..mesh.cols {
+                let tris = [
+                    ([src(i, j), src(i + 1, j), src(i, j + 1)],
+                     [dst(i, j), dst(i + 1, j), dst(i, j + 1)]),
+                    ([src(i + 1, j), src(i + 1, j + 1), src(i, j + 1)],
+                     [dst(i + 1, j), dst(i + 1, j + 1), dst(i, j + 1)]),
+                ];
+                for (s, d) in tris {
+                    let area = (d[1].0 - d[0].0) * (d[2].1 - d[0].1)
+                             - (d[1].1 - d[0].1) * (d[2].0 - d[0].0);
+                    if area.abs() < 1e-6 { continue; }
+                    let min_x = d.iter().map(|p| p.0).fold(f32::MAX, f32::min)
+                        .floor() as i32;
+                    let max_x = d.iter().map(|p| p.0).fold(f32::MIN, f32::max)
+                        .ceil() as i32;
+                    let min_y = d.iter().map(|p| p.1).fold(f32::MAX, f32::min)
+                        .floor() as i32;
+                    let max_y = d.iter().map(|p| p.1).fold(f32::MIN, f32::max)
+                        .ceil() as i32;
+                    for py in min_y.max(0)..=max_y.min(ph - 1) {
+                        for px in min_x.max(0)..=max_x.min(pw - 1) {
+                            let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                            let w0 = ((d[1].0 - fx) * (d[2].1 - fy)
+                                    - (d[1].1 - fy) * (d[2].0 - fx)) / area;
+                            let w1 = ((d[2].0 - fx) * (d[0].1 - fy)
+                                    - (d[2].1 - fy) * (d[0].0 - fx)) / area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
+                                continue;
+                            }
+                            let u = w0 * s[0].0 + w1 * s[1].0 + w2 * s[2].0;
+                            let v = w0 * s[0].1 + w1 * s[1].1 + w2 * s[2].1;
+                            let c = sample(u, v);
+                            let a = c[3] / 255.0 * alpha;
+                            if a <= 0.0 { continue; }
+                            let idx = ((py * pw + px) * 4) as usize;
+                            let data = self.pixmap.data_mut();
+                            for ch in 0..3 {
+                                data[idx + ch] = (c[ch] * alpha
+                                    + data[idx + ch] as f32 * (1.0 - a)) as u8;
+                            }
+                            data[idx + 3] = (255.0 * a
+                                + data[idx + 3] as f32 * (1.0 - a)) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// Warp gambar mengikuti mesh titik kontrol ke rect tujuan (x, y, w, h):
+    /// tiap sel ditriangulasi, tekstur dipetakan afin per segitiga.
+    pub fn mesh_warp_image(&mut self, img: &Pixmap, x: f32, y: f32,
+                           w: f32, h: f32, mesh: &MeshWarp, opacity: f32) {
+        if opacity <= 0.0 { return; }
+        // Jalur cepat ruang layar: raster segitiga manual bilinear, tanpa
+        // mask full-screen per segitiga. Di bawah transform/clip memakai
+        // jalur clip+affine di bawah.
+        if is_identity(self.state.transform) && self.state.mask.is_none() {
+            self.mesh_warp_manual(img, x, y, w, h, mesh, opacity);
+            return;
+        }
+        let (iw, ih) = (img.width() as f32, img.height() as f32);
+        let dst = |i: usize, j: usize| {
+            let p = mesh.point(i, j);
+            (x + p.0 * w, y + p.1 * h)
+        };
+        let src = |i: usize, j: usize| {
+            (i as f32 / mesh.cols as f32 * iw, j as f32 / mesh.rows as f32 * ih)
+        };
+        for j in 0..mesh.rows {
+            for i in 0..mesh.cols {
+                let tris = [
+                    ([src(i, j), src(i + 1, j), src(i, j + 1)],
+                     [dst(i, j), dst(i + 1, j), dst(i, j + 1)]),
+                    ([src(i + 1, j), src(i + 1, j + 1), src(i, j + 1)],
+                     [dst(i + 1, j), dst(i + 1, j + 1), dst(i, j + 1)]),
+                ];
+                for (s, d) in tris {
+                    let Some(affine) = affine_from_triangles(s, d) else { continue };
+                    // lebarkan segitiga clip sedikit agar tidak ada celah seam
+                    let cen = ((d[0].0 + d[1].0 + d[2].0) / 3.0,
+                               (d[0].1 + d[1].1 + d[2].1) / 3.0);
+                    let grown: Vec<(f32, f32)> = d.iter().map(|p| {
+                        let (vx, vy) = (p.0 - cen.0, p.1 - cen.1);
+                        let len = (vx * vx + vy * vy).sqrt().max(1e-3);
+                        (p.0 + vx / len * 0.7, p.1 + vy / len * 0.7)
+                    }).collect();
+                    self.save();
+                    self.clip_path(&{
+                        let mut p = Path2D::new();
+                        p.move_to(grown[0].0, grown[0].1)
+                            .line_to(grown[1].0, grown[1].1)
+                            .line_to(grown[2].0, grown[2].1).close();
+                        match p.build() { Some(path) => path, None => { self.restore(); continue; } }
+                    });
+                    let paint = PixmapPaint {
+                        opacity: (opacity * self.state.alpha).clamp(0.0, 1.0),
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..Default::default()
+                    };
+                    let transform = self.state.transform.pre_concat(affine);
+                    self.pixmap.draw_pixmap(0, 0, img.as_ref(), &paint,
+                                            transform, self.state.mask.as_ref());
+                    self.restore();
+                }
+            }
+        }
+    }
+}
+
+/// Jenis partikel bawaan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParticleKind { Confetti, Sparkle, Bubble }
+/// Emitter partikel deterministik (seeded): posisi murni fungsi waktu,
+/// jadi scrub/render paralel menghasilkan frame yang sama persis.
+#[derive(Clone, Debug)]
+pub struct ParticleEmitter {
+    pub kind: ParticleKind,
+    pub seed: u64,
+    pub count: usize,
+    pub origin: (f32, f32),
+    pub spread: (f32, f32),
+    pub velocity: (f32, f32),
+    pub velocity_spread: (f32, f32),
+    pub gravity: f32,
+    pub life: f32,
+    pub size: f32,
+    pub colors: Vec<Color>,
+}
+impl ParticleEmitter {
+    fn base(kind: ParticleKind, origin: (f32, f32)) -> Self {
+        Self {
+            kind, seed: 1, count: 80, origin, spread: (600.0, 40.0),
+            velocity: (0.0, 60.0), velocity_spread: (120.0, 80.0),
+            gravity: 260.0, life: 3.0, size: 14.0,
+            colors: vec![rgb(255, 90, 90), rgb(255, 200, 60), rgb(80, 200, 160),
+                         rgb(90, 150, 255), rgb(200, 120, 255)],
+        }
+    }
+    pub fn confetti(origin: (f32, f32)) -> Self { Self::base(ParticleKind::Confetti, origin) }
+    pub fn sparkle(origin: (f32, f32)) -> Self {
+        let mut e = Self::base(ParticleKind::Sparkle, origin);
+        e.spread = (700.0, 500.0);
+        e.velocity = (0.0, -30.0);
+        e.velocity_spread = (40.0, 40.0);
+        e.gravity = 0.0;
+        e.life = 1.6;
+        e.colors = vec![rgb(255, 220, 120), rgb(255, 255, 255), rgb(160, 220, 255)];
+        e
+    }
+    pub fn bubble(origin: (f32, f32)) -> Self {
+        let mut e = Self::base(ParticleKind::Bubble, origin);
+        e.velocity = (0.0, -140.0);
+        e.velocity_spread = (50.0, 70.0);
+        e.gravity = -30.0;
+        e.life = 4.0;
+        e.size = 26.0;
+        e.colors = vec![rgb(170, 220, 255), rgb(200, 240, 255)];
+        e
+    }
+    pub fn draw(&self, c: &mut Canvas, t: f32) {
+        for i in 0..self.count {
+            let s = self.seed.wrapping_mul(0x2545F491).wrapping_add(i as u64 * 0x9E3779B9);
+            let (r1, r2, r3, r4, r5) = (random(s), random(s + 1), random(s + 2),
+                                        random(s + 3), random(s + 4));
+            let life = self.life * (0.7 + 0.6 * r3);
+            let age = (t + r1 * life).rem_euclid(life);
+            let p = age / life;
+            let fade = (p * 6.0).min(1.0) * ((1.0 - p) * 4.0).min(1.0);
+            if fade <= 0.0 { continue; }
+            let x0 = self.origin.0 + (r2 - 0.5) * self.spread.0;
+            let y0 = self.origin.1 + (r4 - 0.5) * self.spread.1;
+            let vx = self.velocity.0 + (r5 - 0.5) * self.velocity_spread.0;
+            let vy = self.velocity.1 + (r3 - 0.5) * self.velocity_spread.1;
+            let sway = (age * (2.0 + r2 * 3.0) + r1 * 6.28).sin();
+            let x = x0 + vx * age + sway * 22.0;
+            let y = y0 + vy * age + 0.5 * self.gravity * age * age;
+            let color = self.colors[i % self.colors.len().max(1)];
+            let a = (fade * 255.0) as u8;
+            let col = rgba((color.red() * 255.0) as u8, (color.green() * 255.0) as u8,
+                           (color.blue() * 255.0) as u8, a);
+            let size = self.size * (0.6 + 0.8 * r4);
+            match self.kind {
+                ParticleKind::Confetti => {
+                    c.save();
+                    c.translate(x, y);
+                    c.rotate_deg(age * (180.0 + r2 * 360.0) + r1 * 360.0);
+                    let flip = (age * (4.0 + r5 * 4.0)).cos().abs().max(0.15);
+                    c.rect_fill(-size / 2.0, -size * flip / 4.0, size,
+                                size * flip / 2.0, col);
+                    c.restore();
+                }
+                ParticleKind::Sparkle => {
+                    let tw = 0.35 + 0.65 * (age * 9.0 + r1 * 6.28).sin().abs();
+                    let r = size * tw;
+                    let mut pts = Vec::new();
+                    for k in 0..8 {
+                        let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+                        let rad = if k % 2 == 0 { r } else { r * 0.28 };
+                        pts.push((x + rad * ang.cos(), y + rad * ang.sin()));
+                    }
+                    c.polygon(&pts, col);
+                }
+                ParticleKind::Bubble => {
+                    let r = size * (0.5 + 0.5 * p);
+                    c.ellipse_stroke(x, y, r, r, 0.0,
+                        &StrokeStyle::new(2.5, col));
+                    c.circle(x - r * 0.35, y - r * 0.35, r * 0.18,
+                             rgba(255, 255, 255, (fade * 200.0) as u8));
+                }
+            }
+        }
+    }
+}
+
+/// Transisi bawaan antar adegan (helper Sequence).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Transition { HardCut, Fade, SlideLeft, SlideRight, SlideUp,
+                      WipeDiagonal, Zoom }
+/// Render transisi: `draw_out` adegan lama, `draw_in` adegan baru,
+/// `progress` 0..1. Selama transisi kedua adegan dirender offscreen.
+pub fn render_transition(c: &mut Canvas, progress: f32, kind: Transition,
+                         draw_out: impl Fn(&mut Canvas),
+                         draw_in: impl Fn(&mut Canvas)) {
+    let p = clamp01(progress);
+    if kind == Transition::HardCut || p <= 0.0 {
+        if kind == Transition::HardCut && p >= 0.5 { draw_in(c) } else { draw_out(c) }
+        return;
+    }
+    if p >= 1.0 { draw_in(c); return; }
+    let (w, h) = (c.pixmap.width() as f32, c.pixmap.height() as f32);
+    let out_pm = c.offscreen(|cc| { cc.state = CanvasState {
+        transform: Transform::identity(), mask: None, alpha: 1.0 }; draw_out(cc) });
+    let in_pm = c.offscreen(|cc| { cc.state = CanvasState {
+        transform: Transform::identity(), mask: None, alpha: 1.0 }; draw_in(cc) });
+    let e = easing::ease_in_out_cubic(p);
+    match kind {
+        Transition::Fade => {
+            c.composite(&out_pm, 0.0, 0.0, 1.0);
+            c.composite(&in_pm, 0.0, 0.0, e);
+        }
+        Transition::SlideLeft | Transition::SlideRight | Transition::SlideUp => {
+            let (dx, dy) = match kind {
+                Transition::SlideLeft => ((1.0 - e) * w, 0.0),
+                Transition::SlideRight => (-(1.0 - e) * w, 0.0),
+                _ => (0.0, (1.0 - e) * h),
+            };
+            c.composite(&out_pm, -dx * 0.25, -dy * 0.25, 1.0);
+            c.composite(&in_pm, dx, dy, 1.0);
+        }
+        Transition::WipeDiagonal => {
+            c.composite(&out_pm, 0.0, 0.0, 1.0);
+            let d = e * (w + h);
+            c.save();
+            c.state.transform = Transform::identity();
+            c.state.mask = None;
+            let mut path = Path2D::new();
+            path.move_to(0.0, 0.0).line_to(d, 0.0).line_to(0.0, d).close();
+            if let Some(path) = path.build() { c.clip_path(&path); }
+            c.composite(&in_pm, 0.0, 0.0, 1.0);
+            c.restore();
+            c.line(d, 0.0, 0.0, d, 6.0, rgba(255, 255, 255, 220));
+        }
+        Transition::Zoom => {
+            c.composite(&out_pm, 0.0, 0.0, 1.0);
+            let s = 0.75 + 0.25 * e;
+            c.save();
+            c.translate(w / 2.0, h / 2.0);
+            c.scale(s, s);
+            c.translate(-w / 2.0, -h / 2.0);
+            let paint = PixmapPaint { opacity: e,
+                quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+            c.pixmap.draw_pixmap(0, 0, in_pm.as_ref(), &paint,
+                                 c.state.transform, None);
+            c.restore();
+        }
+        Transition::HardCut => unreachable!(),
+    }
+}
+impl Sequence {
+    /// Alpha fade masuk/keluar di ujung Sequence (0 di luar rentang).
+    pub fn fade_alpha(&self, frame: u32, fade_frames: u32) -> f32 {
+        if frame < self.from || frame >= self.from + self.duration_in_frames {
+            return 0.0;
+        }
+        let local = frame - self.from;
+        let fade = fade_frames.max(1) as f32;
+        (local as f32 / fade).min(1.0)
+            .min((self.duration_in_frames - local) as f32 / fade)
+            .clamp(0.0, 1.0)
+    }
+}
+
+/// Level audio pada detik `t` dari waveform bucket `audio_waveform()`.
+pub fn audio_level_at(waveform: &[f32], t: f32, duration: f32) -> f32 {
+    if waveform.is_empty() || duration <= 0.0 { return 0.0; }
+    let pos = (t / duration).clamp(0.0, 1.0) * (waveform.len() - 1) as f32;
+    let i = pos.floor() as usize;
+    let frac = pos - i as f32;
+    let a = waveform[i];
+    let b = waveform[(i + 1).min(waveform.len() - 1)];
+    a + (b - a) * frac
+}
+/// Haluskan deret level (moving average) agar gerak tidak jitter.
+pub fn smooth_levels(levels: &[f32], window: usize) -> Vec<f32> {
+    if window <= 1 { return levels.to_vec(); }
+    let half = window / 2;
+    (0..levels.len()).map(|i| {
+        let (s, e) = (i.saturating_sub(half), (i + half + 1).min(levels.len()));
+        levels[s..e].iter().sum::<f32>() / (e - s) as f32
+    }).collect()
+}
+/// Penggerak visual dari audio: level + spektrum (dari `audio_waveform` /
+/// `audio_spectrum`) menjadi skala/opacity/bar.
+#[derive(Clone, Debug)]
+pub struct AudioReactive {
+    pub level: f32,
+    pub spectrum: Vec<f32>,
+}
+impl AudioReactive {
+    pub fn new(level: f32, spectrum: Vec<f32>) -> Self {
+        Self { level: level.clamp(0.0, 1.0), spectrum }
+    }
+    pub fn from_waveform(waveform: &[f32], t: f32, duration: f32) -> Self {
+        Self::new(audio_level_at(waveform, t, duration), Vec::new())
+    }
+    /// Skala berdenyut mengikuti level: base * (1 + amount*level).
+    pub fn scale(&self, base: f32, amount: f32) -> f32 {
+        base * (1.0 + amount * self.level)
+    }
+    pub fn opacity(&self, base: f32, amount: f32) -> f32 {
+        (base + amount * self.level).clamp(0.0, 1.0)
+    }
+    /// Tinggi bar ke-i (0..1) dari spektrum; fallback ke level.
+    pub fn bar(&self, i: usize) -> f32 {
+        self.spectrum.get(i).copied().unwrap_or(self.level).clamp(0.0, 1.0)
+    }
+}
+
+/// Preset ekspor ukuran kanvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ExportPreset { Shorts, Landscape16x9, Square1x1, Hd720 }
+impl ExportPreset {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            ExportPreset::Shorts => (1080, 1920),
+            ExportPreset::Landscape16x9 => (1920, 1080),
+            ExportPreset::Square1x1 => (1080, 1080),
+            ExportPreset::Hd720 => (1280, 720),
+        }
+    }
+    pub fn config(&self, fps: u32, duration_in_frames: u32) -> VideoConfig {
+        let (width, height) = self.size();
+        VideoConfig { width, height, fps, duration_in_frames }
+    }
+    pub fn safe_zone(&self) -> (f32, f32, f32, f32) {
+        let (w, h) = self.size();
+        safe_zone(w, h)
+    }
+}
+
+
 // ---------- Render ----------
 
 pub type Composition = dyn Fn(&FrameCtx, &Assets, &mut Canvas) + Sync;
@@ -959,6 +2126,7 @@ pub fn render_frame_rgb(
 ) -> Vec<u8> {
     let ctx = FrameCtx { frame, config: cfg };
     let mut canvas = Canvas::new(cfg.width, cfg.height, bg, assets.font.clone());
+    canvas.fonts = assets.fonts.clone();
     comp(&ctx, assets, &mut canvas);
     let mut rgb = Vec::with_capacity((cfg.width * cfg.height * 3) as usize);
     for px in canvas.pixmap.data().chunks_exact(4) {
@@ -977,6 +2145,7 @@ pub fn render_still(
 ) {
     let ctx = FrameCtx { frame, config: cfg };
     let mut canvas = Canvas::new(cfg.width, cfg.height, bg, assets.font.clone());
+    canvas.fonts = assets.fonts.clone();
     comp(&ctx, assets, &mut canvas);
     canvas.pixmap.save_png(out).expect("simpan still");
 }
@@ -1068,6 +2237,7 @@ pub fn render_frame_rgba(cfg: VideoConfig, frame: u32, assets: &Assets, bg: Colo
                          comp: &Composition) -> Vec<u8> {
     let ctx = FrameCtx { frame, config: cfg };
     let mut canvas = Canvas::new(cfg.width, cfg.height, bg, assets.font.clone());
+    canvas.fonts = assets.fonts.clone();
     comp(&ctx, assets, &mut canvas);
     let mut out = Vec::with_capacity(canvas.pixmap.data().len());
     for px in canvas.pixmap.data().chunks_exact(4) {
@@ -1243,4 +2413,245 @@ mod tests {
         assert_eq!(cropped.dimensions(), (1, 1));
         assert_eq!(offset, (0, 0));
     }
+    // --- v0.3 ---
+    fn count_where(c: &Canvas, f: impl Fn([u8; 4]) -> bool) -> usize {
+        c.pixmap.data().chunks_exact(4)
+            .filter(|p| f([p[0], p[1], p[2], p[3]])).count()
+    }
+
+    #[test]
+    fn pattern_fill_repeats_and_offsets() {
+        let tile = pattern_checker(rgb(255, 0, 0), rgb(0, 0, 255), 20);
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0, Fill::pattern(tile.clone(), 1.0, (0.0, 0.0)));
+        assert!(px(&c, 10, 10)[0] > 200, "sel pertama merah {:?}", px(&c, 10, 10));
+        assert!(px(&c, 30, 10)[2] > 200, "sel kedua biru");
+        assert!(px(&c, 50, 10)[0] > 200, "tile berulang");
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0, Fill::pattern(tile, 1.0, (20.0, 0.0)));
+        assert!(px(&c, 10, 10)[2] > 200, "offset menggeser pattern");
+        // tile prosedural lain tidak panik dan menghasilkan variasi
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0,
+                    Fill::Pattern(PatternFill::new(
+                        pattern_dots(rgb(255, 255, 255), rgb(0, 0, 0), 6.0, 40),
+                        1.0, (0.0, 0.0)).rotated(15.0)));
+        assert!(count_where(&c, |p| p[0] < 60) > 100, "titik tergambar");
+        let _ = pattern_stripes(rgb(0, 0, 0), rgb(255, 255, 255), 10);
+    }
+
+    #[test]
+    fn colored_drop_shadow_and_inner_glow() {
+        let mut c = test_canvas();
+        c.drop_shadow_circle(90.0, 100.0, 40.0, Fill::Solid(rgb(255, 255, 255)),
+            ShadowStyle { dx: 30.0, dy: 0.0, blur: 4.0,
+                          color: rgb(255, 0, 255), opacity: 0.9 });
+        let s = px(&c, 145, 100);
+        assert!(s[0] > 150 && s[1] < 140 && s[2] > 150,
+                "bayangan magenta di kanan bentuk: {s:?}");
+        assert_eq!(px(&c, 10, 10), [255, 255, 255, 255]);
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0, rgb(20, 20, 30));
+        c.inner_glow_rounded_rect(30.0, 30.0, 140.0, 140.0, 24.0,
+                                  rgb(0, 220, 255), 1.0);
+        assert!(px(&c, 34, 100)[2] > px(&c, 100, 100)[2] + 30,
+                "tepi dalam lebih bercahaya dari tengah");
+        c.highlight_ellipse(100.0, 70.0, 50.0, 18.0, -15.0, 0.8);
+        assert!(px(&c, 100, 70)[0] > 120, "highlight glossy");
+    }
+
+    #[test]
+    fn vignette_and_radial_light() {
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0, rgb(160, 160, 160));
+        c.vignette(0.9, rgb(0, 0, 0));
+        assert!(px(&c, 4, 4)[0] < px(&c, 100, 100)[0] - 60,
+                "sudut jauh lebih gelap: {:?} vs {:?}", px(&c, 4, 4), px(&c, 100, 100));
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0, rgb(30, 30, 40));
+        c.radial_light(100.0, 100.0, 90.0, rgb(255, 200, 120), 1.0);
+        assert!(px(&c, 100, 100)[0] > 150, "pusat cahaya terang");
+        assert!(px(&c, 6, 6)[0] < 80, "jauh dari cahaya tetap gelap");
+    }
+
+    #[test]
+    fn blur_and_glow_spread_light() {
+        let mut src = Pixmap::new(100, 100).unwrap();
+        src.fill(rgba(0, 0, 0, 0));
+        tile_rect(&mut src, 48.0, 48.0, 4.0, 4.0, rgb(255, 255, 255));
+        let blurred = blur_pixmap(&src, 6.0);
+        let at = |x: usize, y: usize| blurred.data()[(y * 100 + x) * 4 + 3];
+        assert!(at(50, 50) > at(62, 50) && at(62, 50) > 0,
+                "blur menyebar alpha: {} vs {}", at(50, 50), at(62, 50));
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0, rgb(5, 5, 15));
+        c.glow(rgb(0, 220, 255), 14.0, 2.0, |c| {
+            c.circle(100.0, 100.0, 20.0, rgb(200, 250, 255));
+        });
+        assert!(px(&c, 138, 100)[2] > 60, "halo glow di luar bentuk: {:?}", px(&c, 138, 100));
+        assert!(px(&c, 100, 100)[0] > 150, "bentuk inti tetap terang");
+        // blur_region melembutkan kontras checker
+        let mut c = test_canvas();
+        c.rect_fill(0.0, 0.0, 200.0, 200.0,
+                    Fill::pattern(pattern_checker(rgb(255, 0, 0), rgb(0, 0, 255), 10),
+                                  1.0, (0.0, 0.0)));
+        c.blur_region(0.0, 0.0, 200.0, 200.0, 6.0, 0.0);
+        let p = px(&c, 100, 100);
+        assert!(p[0] > 40 && p[0] < 220 && p[2] > 40,
+                "frosted: warna tercampur {p:?}");
+    }
+
+    #[test]
+    fn mesh_warp_identity_and_wave() {
+        let mut img = Pixmap::new(100, 100).unwrap();
+        img.fill(rgb(220, 40, 40));
+        let mut c = test_canvas();
+        c.mesh_warp_image(&img, 50.0, 50.0, 100.0, 100.0,
+                          &MeshWarp::identity(4, 4), 1.0);
+        assert!(px(&c, 100, 100)[0] > 180, "identity warp menempel");
+        assert_eq!(px(&c, 20, 20), [255, 255, 255, 255]);
+        let wave = MeshWarp::wave(8, 4, 0.18, 0.0);
+        assert!((wave.point(8, 0).1 - 0.0).abs() > 0.05, "titik kontrol terdisplace");
+        let mut c = test_canvas();
+        c.mesh_warp_image(&img, 50.0, 60.0, 100.0, 80.0, &wave, 1.0);
+        assert!(count_where(&c, |p| p[0] > 180 && p[1] < 90) > 4000,
+                "gambar terwarp tetap tergambar luas");
+    }
+
+    #[test]
+    fn particles_are_deterministic() {
+        for kind in [ParticleKind::Confetti, ParticleKind::Sparkle, ParticleKind::Bubble] {
+            let mut e = match kind {
+                ParticleKind::Confetti => ParticleEmitter::confetti((100.0, 20.0)),
+                ParticleKind::Sparkle => ParticleEmitter::sparkle((100.0, 100.0)),
+                ParticleKind::Bubble => ParticleEmitter::bubble((100.0, 180.0)),
+            };
+            e.seed = 42;
+            e.spread = (160.0, 60.0);
+            let mut a = test_canvas();
+            e.draw(&mut a, 1.25);
+            let mut b = test_canvas();
+            e.draw(&mut b, 1.25);
+            assert_eq!(a.pixmap.data(), b.pixmap.data(), "{kind:?} deterministik");
+            let mut d = test_canvas();
+            e.draw(&mut d, 2.1);
+            assert_ne!(a.pixmap.data(), d.pixmap.data(), "{kind:?} bergerak");
+            assert!(count_where(&a, |p| p != [255, 255, 255, 255]) > 50,
+                    "{kind:?} tergambar");
+        }
+    }
+
+    #[test]
+    fn camera_zoom_pan_and_move() {
+        let mut c = test_canvas();
+        c.with_camera(Camera::new(100.0, 100.0, 2.0), |c| {
+            c.rect_fill(90.0, 90.0, 20.0, 20.0, rgb(255, 0, 0));
+            c.text_center(100.0, 60.0, "ZOOM", 20.0, rgb(0, 0, 0));
+        });
+        assert!(px(&c, 100, 100)[0] > 200, "pusat kamera di tengah layar");
+        assert!(px(&c, 85, 100)[0] > 200, "zoom 2x memperlebar bentuk");
+        assert_eq!(px(&c, 60, 100), [255, 255, 255, 255], "di luar bentuk");
+        assert!(count_where(&c, |p| p[0] < 60 && p[1] < 60) > 50,
+                "teks ikut transform kamera");
+        let cam = camera_move(Camera::identity(200.0, 200.0),
+                              Camera::new(50.0, 50.0, 2.0),
+                              1.0, 0.0, 2.0, easing::linear);
+        assert!((cam.x - 75.0).abs() < 0.1 && cam.zoom > 1.3 && cam.zoom < 1.5,
+                "kamera tengah jalan: {cam:?}");
+    }
+
+    #[test]
+    fn text_outline_and_named_fonts() {
+        let mut c = test_canvas();
+        c.text_center_styled(100.0, 100.0, "I", 90.0, rgb(255, 255, 255),
+                             7.0, rgb(0, 0, 0));
+        assert!(count_where(&c, |p| p[0] < 60) > 200,
+                "outline hitam mengelilingi huruf putih");
+        assert!(load_font_file(Path::new("/tidak/ada/font.ttf")).is_err(),
+                "font hilang = error jelas, bukan panic");
+        assert!(fallback_font().is_some());
+        let serif = load_font_file(
+            Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf")).unwrap();
+        let mut c = test_canvas();
+        c.add_font("serif", serif);
+        let w_sans = c.text_width("WWWW", 40.0);
+        let mut w_serif = 0.0;
+        assert!(c.with_font("serif", |c| w_serif = c.text_width("WWWW", 40.0)));
+        assert!((w_sans - w_serif).abs() > 1.0, "font bernama benar-benar berganti");
+        assert!(!c.with_font("tidak-ada", |_| {}), "fallback dilaporkan false");
+    }
+
+    #[test]
+    fn karaoke_caption_active_word_and_safe_zone() {
+        let words = caption_words("satu dua tiga empat", 0.0, 0.5);
+        assert_eq!(words.len(), 4);
+        assert!((words[1].start - 0.5).abs() < 1e-6);
+        let mut c = test_canvas();
+        let style = CaptionStyle { size: 28.0, ..Default::default() };
+        let active = c.karaoke_caption(&words, 0.6, 100.0, 100.0, &style);
+        assert_eq!(active, Some(1), "kata kedua aktif di 0.6 dtk");
+        assert!(count_where(&c, |p| p[0] > 220 && p[1] > 180 && p[2] < 110) > 200,
+                "chip kuning kata aktif tergambar");
+        // cy di luar zona aman dijepit masuk
+        let mut c = test_canvas();
+        c.karaoke_caption(&words, 0.1, 100.0, 199.0, &style);
+        let bottom_yellow = (190..200).any(|y| (0..200).any(|x| {
+            let p = px(&c, x, y); p[0] > 220 && p[1] > 180 && p[2] < 110
+        }));
+        assert!(!bottom_yellow, "caption tidak menempel tepi bawah");
+    }
+
+    #[test]
+    fn transitions_fade_wipe_slide_hardcut() {
+        let red = |c: &mut Canvas| c.rect_fill(0.0, 0.0, 200.0, 200.0, rgb(255, 0, 0));
+        let blue = |c: &mut Canvas| c.rect_fill(0.0, 0.0, 200.0, 200.0, rgb(0, 0, 255));
+        let mut c = test_canvas();
+        render_transition(&mut c, 0.5, Transition::Fade, red, blue);
+        let p = px(&c, 100, 100);
+        assert!(p[0] > 90 && p[0] < 170 && p[2] > 90 && p[2] < 170,
+                "fade tengah = campuran {p:?}");
+        let mut c = test_canvas();
+        render_transition(&mut c, 0.5, Transition::WipeDiagonal, red, blue);
+        assert!(px(&c, 12, 12)[2] > 200, "wipe: kiri-atas adegan baru");
+        assert!(px(&c, 190, 190)[0] > 200, "wipe: kanan-bawah adegan lama");
+        let mut c = test_canvas();
+        render_transition(&mut c, 0.5, Transition::SlideLeft, red, blue);
+        assert!(px(&c, 160, 100)[2] > 200 && px(&c, 40, 100)[0] > 200,
+                "slide: baru masuk dari kanan");
+        let mut c = test_canvas();
+        render_transition(&mut c, 0.4, Transition::HardCut, red, blue);
+        assert!(px(&c, 100, 100)[0] > 200, "hard cut sebelum titik potong");
+        let mut c = test_canvas();
+        render_transition(&mut c, 0.6, Transition::HardCut, red, blue);
+        assert!(px(&c, 100, 100)[2] > 200, "hard cut sesudah titik potong");
+        let seq = Sequence::new(10, 100);
+        assert_eq!(seq.fade_alpha(5, 10), 0.0);
+        assert!(seq.fade_alpha(15, 10) > 0.4 && seq.fade_alpha(60, 10) == 1.0);
+    }
+
+    #[test]
+    fn audio_reactive_drives_scale_and_bars() {
+        let wave = vec![0.0, 0.5, 1.0, 0.5, 0.0];
+        assert!((audio_level_at(&wave, 2.0, 4.0) - 1.0).abs() < 0.01);
+        assert!((audio_level_at(&wave, 1.0, 4.0) - 0.5).abs() < 0.01);
+        let loud = AudioReactive::new(1.0, vec![0.2, 0.9]);
+        let quiet = AudioReactive::new(0.0, vec![]);
+        assert!(loud.scale(100.0, 0.5) > quiet.scale(100.0, 0.5));
+        assert!(loud.opacity(0.4, 0.6) > quiet.opacity(0.4, 0.6));
+        assert!((loud.bar(1) - 0.9).abs() < 1e-6);
+        assert_eq!(smooth_levels(&wave, 3).len(), wave.len());
+    }
+
+    #[test]
+    fn export_presets_and_safe_zone() {
+        assert_eq!(ExportPreset::Shorts.size(), (1080, 1920));
+        assert_eq!(ExportPreset::Landscape16x9.size(), (1920, 1080));
+        assert_eq!(ExportPreset::Square1x1.size(), (1080, 1080));
+        let cfg = ExportPreset::Shorts.config(30, 900);
+        assert_eq!((cfg.width, cfg.height, cfg.fps), (1080, 1920, 30));
+        let (x, y, w, h) = ExportPreset::Shorts.safe_zone();
+        assert!(x > 0.0 && y > 150.0 && x + w < 1080.0 && y + h < 1920.0 - 250.0,
+                "zona aman Shorts menjauhi UI: {:?}", (x, y, w, h));
+    }
+
 }

@@ -3,7 +3,7 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.2.0). The core that our own production needs is
+> Status: **alpha** (v0.3.0). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
 
@@ -72,8 +72,17 @@ features are done, the rest is mapped, not claimed.
 | Video / OffthreadVideo | 🟡 | ffmpeg frame-pipe decode planned |
 | Audio (volume, trim, loop) | ✅/🟡 | Per-Sequence concat proven; volume/trim via ffmpeg filters planned |
 | useAudioData / audio visualization | ✅ | `audio_waveform()` peaks + `audio_spectrum()` Goertzel bins via ffmpeg decode; verified on 440 Hz tone |
-| Transitions | ✅ | Fade/slide/spring written in the composition |
-| Captions/subtitles | ✅ | Timed label chips/headlines; SRT burn-in planned |
+| Transitions | ✅ | Built-in `render_transition`: hard cut, fade, slide L/R/up, diagonal wipe, zoom (v0.3) |
+| Captions/subtitles | ✅ | Word-by-word karaoke caption with active-word chip + UI safe zone (v0.3); SRT burn-in planned |
+| Pattern/texture fill | ✅ | `Fill::pattern` tile repeat/mirror/pad, scale/offset/rotation; procedural checker/dots/stripes tiles (v0.3) |
+| Shadow & 2D lighting | ✅ | Colored drop shadow, inner glow, glossy highlight, radial light (Screen), vignette (v0.3) |
+| Blur / glow | ✅ | `blur_pixmap`/`blur_layer`/`blur_region` (frosted), neon `glow` (v0.3) |
+| Mesh warp | ✅ | `MeshWarp` control grid (identity/wave/custom), per-triangle affine texture mapping (v0.3) |
+| Particles | ✅ | Deterministic seeded emitters: confetti, sparkle, bubble — pure function of time (v0.3) |
+| Camera zoom/pan | ✅ | `Camera` + `camera_move` with easing, log-zoom interpolation; text follows camera (v0.3) |
+| Text outline & fonts | ✅ | `text_*_styled` stroke outline; named fonts `add_font`/`with_font` with explicit fallback, `load_font_file` errors instead of panicking (v0.3) |
+| Audio-reactive | ✅ | `AudioReactive` level/spectrum → scale/opacity/bars; `audio_spectrum_series` decodes once (v0.3) |
+| Export presets | ✅ | `ExportPreset::Shorts` 1080×1920, 16:9 1920×1080, 1:1 1080×1080, 720p; `safe_zone()` (v0.3) |
 | Data-driven props / parametrize | ✅ | Composition is a Rust function; manifest JSON read as data |
 | calculateMetadata | 🟡 | Duration from manifest; helper planned |
 | delayRender/continueRender | ➖ | Assets preload synchronously; no async per-frame loading |
@@ -127,7 +136,22 @@ hit: no polygon, no rotated ellipse, primitive-only style):
 - `render_gif()`, `render_alpha_video()` (WebM VP9 alpha / ProRes 4444),
   `tiny_skia` re-exported for low-level types
 
-Proof: `examples/demo_kepiting.rs` — a Duolingo-style crab mascot drawn
+New in v0.3.0 (explainer/Shorts production gaps): pattern/texture fill,
+colored drop shadow + inner glow/highlight/radial light/vignette,
+gaussian-approx blur layer/region + neon glow, mesh warp over a control
+grid, deterministic seeded particles (confetti/sparkle/bubble), camera
+zoom/pan with easing (text now follows transforms), text outline +
+named fonts with clear fallback, built-in word-by-word karaoke captions
+with UI safe zone, built-in transitions (hard cut/fade/slide/diagonal
+wipe/zoom) as a Sequence helper, audio-reactive scale/opacity/bars, and
+export presets (Shorts 1080×1920, 16:9, 1:1, 720p). All additive: the
+old primitives keep their fast paths (canvas micro-bench unchanged
+within VM noise, same checksum). 18 unit tests cover old + new API.
+
+Proof: `examples/demo_v030.rs` — one 21 s vertical Shorts composition
+(1080×1920, 24 fps) showing every v0.3 feature scene by scene with
+built-in transitions between scenes and synthesized audio driving the
+audio-reactive scene. Earlier proof: `examples/demo_kepiting.rs` — a Duolingo-style crab mascot drawn
 entirely with the v2 API (gradient body, bezier claws/eye-stalks, rotated
 spots/blush, clipped sea, arc title), 300 frames 1280×720 rendered +
 encoded in ~11.5 s (26 fps incl. x264) on the small VM, plus GIF and
