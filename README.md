@@ -160,8 +160,10 @@ seconds or milliseconds, no serde dependency) with `caption_at`;
 pattern tiles load **from image files** (PNG/JPEG) via
 `load_pattern_tile` / `Assets::add_pattern`; karaoke active-word layout
 no longer overlaps neighbours; per-feature examples index with snippets
-in `examples/README.md`; GitHub Actions CI (build + unit tests + bench
-smoke). 22 unit tests. Proof: `examples/demo_v035.rs` — 14 s vertical
+in `examples/README.md`; GitHub Actions CI workflow prepared at
+`.github/workflows/ci.yml` (build + unit tests + bench smoke) — the
+GitHub integration cannot write workflow files (403), so it still needs
+one push through the web editor / a normal git push to go live. 22 unit tests. Proof: `examples/demo_v035.rs` — 14 s vertical
 Shorts, camera-zoom world effects, frosted gaussian panel, SRT caption,
 file pattern + JSON-timing caption.
 
