@@ -448,6 +448,65 @@ impl Mesh3D {
         Self { positions, indices, face_colors: colors }
     }
 
+    /// Bola UV berpusat di origin (kepala membulat, lampu, planet).
+    /// Shading flat per segmen; 24×16 cukup halus untuk ukuran Shorts.
+    pub fn sphere(radius: f32, width_seg: u32, height_seg: u32, color: Color) -> Self {
+        let (ws, hs) = (width_seg.max(4), height_seg.max(3));
+        let mut positions = Vec::new();
+        for j in 0..=hs {
+            let phi = j as f32 / hs as f32 * std::f32::consts::PI;
+            for i in 0..=ws {
+                let theta = i as f32 / ws as f32 * std::f32::consts::TAU;
+                positions.push(Vec3::new(
+                    radius * phi.sin() * theta.sin(),
+                    radius * phi.cos(),
+                    radius * phi.sin() * theta.cos(),
+                ));
+            }
+        }
+        let mut indices = Vec::new();
+        let mut colors = Vec::new();
+        let stride = ws + 1;
+        for j in 0..hs {
+            for i in 0..ws {
+                let a = j * stride + i;
+                let b = a + 1;
+                let c = a + stride;
+                let d = c + 1;
+                // Winding keluar: phi turun dari kutub atas.
+                indices.push([a, c, b]);
+                indices.push([b, c, d]);
+                colors.extend_from_slice(&[color; 2]);
+            }
+        }
+        Self { positions, indices, face_colors: colors }
+    }
+
+    /// Kerucut sumbu Y: alas lingkaran di −h/2, puncak di +h/2
+    /// (atap, pohon pinus, topi).
+    pub fn cone(radius: f32, height: f32, segments: u32, color: Color) -> Self {
+        let seg = segments.max(3);
+        let hy = height / 2.0;
+        let mut positions = Vec::new();
+        for i in 0..seg {
+            let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+            positions.push(Vec3::new(radius * a.sin(), -hy, radius * a.cos()));
+        }
+        let apex = positions.len() as u32;
+        positions.push(Vec3::new(0.0, hy, 0.0));
+        let center = positions.len() as u32;
+        positions.push(Vec3::new(0.0, -hy, 0.0));
+        let mut indices = Vec::new();
+        let mut colors = Vec::new();
+        for i in 0..seg {
+            let j = (i + 1) % seg;
+            indices.push([i, j, apex]);
+            indices.push([center, j, i]);
+            colors.extend_from_slice(&[color; 2]);
+        }
+        Self { positions, indices, face_colors: colors }
+    }
+
     /// Quad XY `w × h` menghadap +Z (jendela, papan, decal wajah datar).
     pub fn quad(w: f32, h: f32, color: Color) -> Self {
         let (x, y) = (w / 2.0, h / 2.0);
@@ -630,6 +689,14 @@ impl Default for Shadow3D {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct PointLight3D {
+    pub position: Vec3,
+    pub color: Color,
+    pub radius: f32,
+    pub intensity: f32,
+}
+
+#[derive(Clone, Debug)]
 pub struct Quality3D {
     /// Thread raster per band baris. 1 = jalur lama. Naikkan untuk
     /// still/preview satu frame; render video yang sudah paralel per
@@ -641,11 +708,14 @@ pub struct Quality3D {
     pub shadows: Option<Shadow3D>,
     /// Ambient hemisferik (langit, tanah) menggantikan ambient skalar.
     pub hemisphere: Option<(Color, Color)>,
+    /// Lampu titik per-muka (lampu jalan, jendela, api): diffuse dengan
+    /// atenuasi jarak, tanpa shadow.
+    pub point_lights: Vec<PointLight3D>,
 }
 
 impl Default for Quality3D {
     fn default() -> Self {
-        Self { threads: 1, fxaa: false, shadows: None, hemisphere: None }
+        Self { threads: 1, fxaa: false, shadows: None, hemisphere: None, point_lights: Vec::new() }
     }
 }
 
@@ -661,6 +731,7 @@ impl Quality3D {
             fxaa: true,
             shadows: Some(Shadow3D::default()),
             hemisphere: Some((rgb(150, 175, 220), rgb(90, 75, 60))),
+            point_lights: Vec::new(),
         }
     }
 }
@@ -685,6 +756,8 @@ fn shade_color(
     material: &Material3D,
     view_dir: Vec3,
     hemisphere: Option<(Color, Color)>,
+    point_lights: &[PointLight3D],
+    world_pos: Vec3,
 ) -> (f32, f32, f32, f32) {
     let ambient = light.ambient.clamp(0.0, 1.0);
     let diffuse = normal.dot(light_dir).max(0.0);
@@ -711,6 +784,15 @@ fn shade_color(
     let mut r = br * ((ar + lc.red() * kd) * (1.0 - e) + e);
     let mut g = bg * ((ag + lc.green() * kd) * (1.0 - e) + e);
     let mut b = bb * ((ab + lc.blue() * kd) * (1.0 - e) + e);
+    for pl in point_lights {
+        let to_light = pl.position - world_pos;
+        let dist = to_light.length().max(1e-4);
+        let atten = pl.intensity / (1.0 + (dist / pl.radius.max(0.01)).powi(2));
+        let diff = normal.dot(to_light * (1.0 / dist)).max(0.0) * atten * (1.0 - e);
+        r += br * pl.color.red() * diff;
+        g += bg * pl.color.green() * diff;
+        b += bb * pl.color.blue() * diff;
+    }
     if material.specular > 0.001 && diffuse > 0.0 {
         let half = (light_dir + view_dir).normalize();
         let spec = normal.dot(half).max(0.0).powf(material.shininess) * material.specular * (1.0 - e);
@@ -1570,6 +1652,7 @@ pub fn render_scene3d_styled_stats(
             let rgba = shade_color(
                 base, obj.tint, &scene.light, light_dir, normal, obj.emissive,
                 &so.material, view_dir, quality.hemisphere,
+                &quality.point_lights, centroid_world,
             );
             if rgba.3 <= 0.001 {
                 continue;
@@ -2135,5 +2218,31 @@ mod tests {
         let smooth = render_scene3d_styled(&scene, &objs, &q, 160, 160);
         assert_ne!(raw.data(), smooth.data(), "fxaa mengubah tepi");
         assert_eq!(px(&raw, 80, 80), px(&smooth, 80, 80), "interior datar tak berubah");
+    }
+    #[test]
+    fn sphere_cone_dan_point_light() {
+        let sphere = Mesh3D::sphere(1.0, 24, 16, rgb(220, 160, 90));
+        let cone = Mesh3D::cone(1.0, 2.4, 18, rgb(70, 140, 80));
+        let scene = scene_cam(Vec3::new(0.0, 0.5, 6.0));
+        let pm = render_scene3d_pixmap(&scene, &[
+            Object3D::new(&sphere, Transform3D::at(-1.2, 0.0, 0.0)),
+            Object3D::new(&cone, Transform3D::at(1.2, 0.0, 0.0)),
+        ], 200, 160);
+        assert_eq!(px(&pm, 62, 80)[3], 255, "bola terlihat");
+        assert_eq!(px(&pm, 138, 80)[3], 255, "kerucut terlihat");
+        // Point light dekat mengangkat kecerahan muka yang membelakangi matahari.
+        let cube = Mesh3D::cube_solid(2.0, rgb(200, 200, 200));
+        let mut dark = scene_cam(Vec3::new(0.0, 0.0, 6.0));
+        dark.light = Light3D { direction: Vec3::new(0.0, 0.0, -1.0), ambient: 0.1, ..Default::default() };
+        let objs = [StyledObject3D::new(Object3D::new(&cube, Transform3D::identity()))];
+        let before = render_scene3d_styled(&dark, &objs, &Quality3D::default(), 160, 160);
+        let mut q = Quality3D::default();
+        q.point_lights.push(PointLight3D {
+            position: Vec3::new(0.0, 0.0, 3.0), color: rgb(255, 190, 120),
+            radius: 4.0, intensity: 1.2,
+        });
+        let after = render_scene3d_styled(&dark, &objs, &q, 160, 160);
+        assert!(px(&after, 80, 80)[0] > px(&before, 80, 80)[0] + 40,
+                "point light menerangi: {:?} -> {:?}", px(&before, 80, 80), px(&after, 80, 80));
     }
 }

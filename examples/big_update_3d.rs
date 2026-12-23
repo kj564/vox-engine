@@ -40,7 +40,7 @@ fn build() -> Town {
         roof: Mesh3D::cuboid(5.4, 0.35, 5.4, [rgb(105, 72, 64); 6]),
         window: Mesh3D::quad(0.62, 0.85, rgb(255, 255, 255)),
         trunk: Mesh3D::cuboid(0.22, 1.1, 0.22, [rgb(95, 66, 44); 6]),
-        foliage: Mesh3D::cube_solid(1.25, rgb(58, 112, 62)),
+        foliage: Mesh3D::sphere(0.85, 18, 12, rgb(58, 112, 62)),
         pole: Mesh3D::cuboid(0.12, 3.4, 0.12, [rgb(52, 54, 64); 6]),
         lamp: Mesh3D::cube_solid(0.34, rgb(255, 214, 130)),
         body: Mesh3D::cuboid(1.15, 1.15, 0.58, [rgb(38, 140, 150); 6]),
@@ -147,6 +147,18 @@ fn objects<'a>(t: &'a Town, time: f32, styled: bool) -> Vec<StyledObject3D<'a>> 
     objs
 }
 
+fn quality_final(time: f32) -> Quality3D {
+    let mut q = Quality3D::final_quality();
+    let cz = -4.0 - time * 1.4;
+    for i in 0..4 {
+        q.point_lights.push(PointLight3D {
+            position: Vec3::new(if i % 2 == 0 { -4.0 } else { 4.0 }, 3.65, cz + 6.0 - i as f32 * 6.4),
+            color: rgb(255, 190, 120), radius: 5.0, intensity: 0.9,
+        });
+    }
+    q
+}
+
 fn scene_at(time: f32) -> Scene3D {
     let cz = -4.0 - time * 1.4;
     let mut scene = Scene3D::new(
@@ -172,7 +184,7 @@ fn main() {
     before.save_png(out_dir.join("big-update-before.png")).unwrap();
     let styled = objects(&town, 1.0, true);
     let (after, stats) = render_scene3d_styled_stats(
-        &scene, &styled, &Quality3D::final_quality(), 1080, 1920);
+        &scene, &styled, &quality_final(1.0), 1080, 1920);
     after.save_png(out_dir.join("big-update-after.png")).unwrap();
     println!("stats: {stats:?}");
     if std::env::var("VOX_DEMO_STILL_ONLY").is_ok() { return; }
@@ -183,7 +195,7 @@ fn main() {
         ("lama+fxaa", Quality3D { fxaa: true, ..Default::default() }),
         ("styled tanpa fxaa", Quality3D::default()),
         ("fxaa", Quality3D { fxaa: true, ..Default::default() }),
-        ("final shadow+fxaa+hemi", Quality3D::final_quality()),
+        ("final shadow+fxaa+hemi+point", quality_final(0.0)),
         ("preview threads4+fxaa", Quality3D::preview()),
     ] {
         let start = std::time::Instant::now();
@@ -204,14 +216,14 @@ fn main() {
         let t = ctx.time();
         let objs = objects(town_ref, t, true);
         c.draw_scene3d_styled(&scene_at(t), (0.0, 0.0, ctx.config.width as f32, ctx.config.height as f32),
-                              &objs, &Quality3D::final_quality());
+                              &objs, &quality_final(t));
     };
     let segments: Vec<SegmentSpec> = (0..6)
         .map(|i| SegmentSpec {
             id: format!("shot{}", i + 1),
             start_frame: i * 24,
             frames: 24,
-            cache_key: format!("big-update-demo-v2-shot{}", i + 1),
+            cache_key: format!("big-update-demo-v3-shot{}", i + 1),
         })
         .collect();
     let cache = out_dir.join(".segment-cache");

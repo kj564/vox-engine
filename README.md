@@ -3,7 +3,7 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.5.0). The core that our own production needs is
+> Status: **alpha** (v0.5.1). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
 
@@ -36,7 +36,7 @@ Renderer 3D ditulis ulang di jalur panasnya, API lama tetap kompatibel
   audit QA, `bench_frame_cost` sebelum render penuh.
 - Demo: `cargo run --release --example big_update_3d`
   (still sebelum/sesudah, bench kualitas, bukti cache segmen).
-- Tes 39 → 44.
+- Tes 39 → 45. v0.5.1: primitif sphere/cone + point light per-muka.
 
 Catatan REA: Tesseract (mirage-hq) lisensinya proprietari anti-kompetisi
 dan anti-RE — tidak ada materi/tekniknya yang dipakai di update ini;
