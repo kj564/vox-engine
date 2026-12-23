@@ -347,11 +347,152 @@ pub struct Mesh3D {
     /// Warna per segitiga; kosong = pakai `tint` objek. Bila terisi,
     /// `tint` tetap mengalikan (putih = netral).
     pub face_colors: Vec<Color>,
+    /// UV per vertex untuk tekstur gambar (v0.6); kosong = tanpa UV.
+    /// Konvensi OBJ: (0,0) kiri-bawah, (1,1) kanan-atas, wrap repeat.
+    pub uvs: Vec<[f32; 2]>,
+    /// Normal per vertex untuk smooth shading (v0.6); kosong = flat.
+    pub normals: Vec<Vec3>,
 }
 
 impl Mesh3D {
     pub fn new(positions: Vec<Vec3>, indices: Vec<[u32; 3]>, face_colors: Vec<Color>) -> Self {
-        Self { positions, indices, face_colors }
+        Self { positions, indices, face_colors, uvs: Vec::new(), normals: Vec::new() }
+    }
+
+    pub fn with_uvs(mut self, uvs: Vec<[f32; 2]>) -> Self {
+        self.uvs = uvs;
+        self
+    }
+    pub fn with_normals(mut self, normals: Vec<Vec3>) -> Self {
+        self.normals = normals;
+        self
+    }
+
+    /// Hitung normal vertex rata-rata (smooth) dari muka yang berbagi
+    /// posisi persis sama. Untuk mesh OBJ tanpa `vn` / primitif kasar.
+    pub fn compute_smooth_normals(&mut self) {
+        let mut acc = vec![Vec3::ZERO; self.positions.len()];
+        for tri in &self.indices {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if a >= acc.len() || b >= acc.len() || c >= acc.len() {
+                continue;
+            }
+            let n = (self.positions[b] - self.positions[a])
+                .cross(self.positions[c] - self.positions[a]);
+            // Sebarkan ke semua vertex berposisi sama (mesh hasil
+            // ekspansi OBJ punya vertex duplikat per sudut).
+            for &i in &[a, b, c] {
+                acc[i] = acc[i] + n;
+            }
+        }
+        // Rata-ratakan duplikat posisi persis.
+        let mut out = vec![Vec3::ZERO; self.positions.len()];
+        for i in 0..self.positions.len() {
+            let mut sum = Vec3::ZERO;
+            for j in 0..self.positions.len() {
+                if self.positions[j] == self.positions[i] {
+                    sum = sum + acc[j];
+                }
+            }
+            out[i] = sum.normalize();
+        }
+        self.normals = out;
+    }
+
+    /// Muat mesh Wavefront OBJ dari teks: `v`, `vt`, `vn`, `f`
+    /// (termasuk indeks negatif dan poligon >3 sudut via fan).
+    /// `o`/`g`/`s`/`usemtl`/`mtllib` diabaikan; semua muka berwarna
+    /// `color` (tekstur gambar dipasang lewat `StyledObject3D`).
+    /// Sudut diekspansi per muka agar UV/normal per sudut selaras.
+    pub fn from_obj_str(text: &str, color: Color) -> Result<Mesh3D, String> {
+        let mut verts: Vec<Vec3> = Vec::new();
+        let mut tex: Vec<[f32; 2]> = Vec::new();
+        let mut norms: Vec<Vec3> = Vec::new();
+        let mut positions: Vec<Vec3> = Vec::new();
+        let mut uvs: Vec<[f32; 2]> = Vec::new();
+        let mut normals: Vec<Vec3> = Vec::new();
+        let mut indices: Vec<[u32; 3]> = Vec::new();
+        let mut face_colors: Vec<Color> = Vec::new();
+        let resolve = |idx: i64, len: usize, line: usize| -> Result<usize, String> {
+            let i = if idx > 0 {
+                idx - 1
+            } else if idx < 0 {
+                len as i64 + idx
+            } else {
+                return Err(format!("OBJ baris {line}: indeks 0 tidak valid"));
+            };
+            if i < 0 || i as usize >= len {
+                return Err(format!("OBJ baris {line}: indeks {idx} di luar jangkauan ({len})"));
+            }
+            Ok(i as usize)
+        };
+        for (ln, raw) in text.lines().enumerate() {
+            let line = ln + 1;
+            let mut parts = raw.split_whitespace();
+            let Some(tag) = parts.next() else { continue };
+            let args: Vec<&str> = parts.collect();
+            let num = |i: usize| -> Result<f32, String> {
+                args.get(i)
+                    .ok_or_else(|| format!("OBJ baris {line}: argumen kurang"))?
+                    .parse::<f32>()
+                    .map_err(|_| format!("OBJ baris {line}: bukan angka: {}", args[i]))
+            };
+            match tag {
+                "v" => verts.push(Vec3::new(num(0)?, num(1)?, num(2)?)),
+                "vt" => tex.push([num(0)?, num(1)?]),
+                "vn" => norms.push(Vec3::new(num(0)?, num(1)?, num(2)?).normalize()),
+                "f" => {
+                    if args.len() < 3 {
+                        return Err(format!("OBJ baris {line}: muka < 3 sudut"));
+                    }
+                    let mut corners: Vec<u32> = Vec::with_capacity(args.len());
+                    for arg in &args {
+                        let mut it = arg.split('/');
+                        let vi: i64 = it.next().unwrap_or("").parse()
+                            .map_err(|_| format!("OBJ baris {line}: sudut tidak valid: {arg}"))?;
+                        let ti = it.next().filter(|t| !t.is_empty())
+                            .map(|t| t.parse::<i64>().map_err(|_| format!("OBJ baris {line}: vt tidak valid: {arg}")))
+                            .transpose()?;
+                        let ni = it.next().filter(|t| !t.is_empty())
+                            .map(|t| t.parse::<i64>().map_err(|_| format!("OBJ baris {line}: vn tidak valid: {arg}")))
+                            .transpose()?;
+                        positions.push(verts[resolve(vi, verts.len(), line)?]);
+                        uvs.push(match ti {
+                            Some(t) => tex[resolve(t, tex.len(), line)?],
+                            None => [0.0, 0.0],
+                        });
+                        normals.push(match ni {
+                            Some(n) => norms[resolve(n, norms.len(), line)?],
+                            None => Vec3::ZERO,
+                        });
+                        corners.push((positions.len() - 1) as u32);
+                    }
+                    for k in 1..corners.len() - 1 {
+                        indices.push([corners[0], corners[k], corners[k + 1]]);
+                        face_colors.push(color);
+                    }
+                }
+                _ => {} // o, g, s, usemtl, mtllib, #, dll.
+            }
+        }
+        if indices.is_empty() {
+            return Err("OBJ: tidak ada muka (f)".to_string());
+        }
+        let has_uv = uvs.iter().any(|uv| uv[0] != 0.0 || uv[1] != 0.0);
+        let has_n = normals.iter().any(|n| *n != Vec3::ZERO);
+        Ok(Mesh3D {
+            positions,
+            indices,
+            face_colors,
+            uvs: if has_uv { uvs } else { Vec::new() },
+            normals: if has_n { normals } else { Vec::new() },
+        })
+    }
+
+    pub fn from_obj_file(path: &std::path::Path, color: Color) -> Result<Mesh3D, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("OBJ {}: {e}", path.display()))?;
+        Self::from_obj_str(&text, color)
     }
 
     /// Balok berpusat di origin. Urutan warna muka:
@@ -384,7 +525,10 @@ impl Mesh3D {
             colors.push(face_colors[i]);
             colors.push(face_colors[i]);
         }
-        Self { positions, indices, face_colors: colors }
+        let uvs: Vec<[f32; 2]> = (0..6)
+            .flat_map(|_| [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+            .collect();
+        Self { positions, indices, face_colors: colors, uvs, normals: Vec::new() }
     }
 
     pub fn cube(size: f32, face_colors: [Color; 6]) -> Self {
@@ -408,6 +552,8 @@ impl Mesh3D {
             ],
             indices: vec![[0, 1, 2], [0, 2, 3]],
             face_colors: vec![color, color],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            normals: vec![Vec3::Y; 4],
         }
     }
 
@@ -445,7 +591,18 @@ impl Mesh3D {
             indices.push([center_b, b1, b0]); // tutup bawah (−Y)
             colors.extend_from_slice(&[color; 4]);
         }
-        Self { positions, indices, face_colors: colors }
+        let mut uvs = Vec::with_capacity(positions.len());
+        let mut normals = Vec::with_capacity(positions.len());
+        for ring in 0..2 {
+            for i in 0..seg {
+                let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+                uvs.push([i as f32 / seg as f32, ring as f32]);
+                normals.push(Vec3::new(a.sin(), 0.0, a.cos()));
+            }
+        }
+        uvs.push([0.5, 0.5]); normals.push(Vec3::new(0.0, -1.0, 0.0));
+        uvs.push([0.5, 0.5]); normals.push(Vec3::Y);
+        Self { positions, indices, face_colors: colors, uvs, normals }
     }
 
     /// Bola UV berpusat di origin (kepala membulat, lampu, planet).
@@ -479,7 +636,15 @@ impl Mesh3D {
                 colors.extend_from_slice(&[color; 2]);
             }
         }
-        Self { positions, indices, face_colors: colors }
+        let mut uvs = Vec::with_capacity(positions.len());
+        let mut normals = Vec::with_capacity(positions.len());
+        for j in 0..=hs {
+            for i in 0..=ws {
+                uvs.push([i as f32 / ws as f32, 1.0 - j as f32 / hs as f32]);
+                normals.push(positions[(j * stride + i) as usize].normalize());
+            }
+        }
+        Self { positions, indices, face_colors: colors, uvs, normals }
     }
 
     /// Kerucut sumbu Y: alas lingkaran di −h/2, puncak di +h/2
@@ -504,7 +669,16 @@ impl Mesh3D {
             indices.push([center, j, i]);
             colors.extend_from_slice(&[color; 2]);
         }
-        Self { positions, indices, face_colors: colors }
+        let mut uvs = Vec::with_capacity(positions.len());
+        let mut normals = Vec::with_capacity(positions.len());
+        for i in 0..seg {
+            let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+            uvs.push([i as f32 / seg as f32, 0.0]);
+            normals.push(Vec3::new(a.sin(), radius / height.max(1e-4), a.cos()).normalize());
+        }
+        uvs.push([0.5, 1.0]); normals.push(Vec3::Y);
+        uvs.push([0.5, 0.5]); normals.push(Vec3::new(0.0, -1.0, 0.0));
+        Self { positions, indices, face_colors: colors, uvs, normals }
     }
 
     /// Quad XY `w × h` menghadap +Z (jendela, papan, decal wajah datar).
@@ -519,6 +693,8 @@ impl Mesh3D {
             ],
             indices: vec![[0, 1, 2], [0, 2, 3]],
             face_colors: vec![color, color],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            normals: vec![Vec3::new(0.0, 0.0, 1.0); 4],
         }
     }
 }
@@ -624,11 +800,15 @@ pub struct Material3D {
     pub texture_scale: f32,
     /// Kekuatan pola 0..1 (1 = kontras penuh).
     pub texture_strength: f32,
+    /// Smooth shading per-vertex (butuh `Mesh3D.normals`); tanpa
+    /// normal vertex jatuh ke flat. Bola/kerucut/silinder + OBJ `vn`
+    /// langsung halus; biaya per piksel hanya untuk objek smooth.
+    pub smooth: bool,
 }
 
 impl Default for Material3D {
     fn default() -> Self {
-        Self { specular: 0.0, shininess: 24.0, texture: Texture3D::None, texture_scale: 1.0, texture_strength: 1.0 }
+        Self { specular: 0.0, shininess: 24.0, texture: Texture3D::None, texture_scale: 1.0, texture_strength: 1.0, smooth: false }
     }
 }
 
@@ -636,9 +816,79 @@ impl Material3D {
     pub fn textured(texture: Texture3D, scale: f32) -> Self {
         Self { texture, texture_scale: scale, ..Default::default() }
     }
+    pub fn smooth(mut self) -> Self {
+        self.smooth = true;
+        self
+    }
     pub fn glossy(specular: f32, shininess: f32) -> Self {
         Self { specular: specular.clamp(0.0, 1.0), shininess: shininess.max(1.0), ..Default::default() }
     }
+}
+
+/// Tekstur gambar dengan mip chain (box filter) untuk sampling
+/// anti-moire pada permukaan miring/jauh (jalan, dinding, papan).
+/// Bangun sekali, pakai antar-frame lewat `with_texture`.
+#[derive(Clone, Debug)]
+pub struct TextureImage {
+    levels: Vec<Pixmap>,
+}
+
+impl TextureImage {
+    pub fn new(base: Pixmap) -> Self {
+        let mut levels = vec![base];
+        loop {
+            let prev = levels.last().unwrap();
+            let (w, h) = (prev.width(), prev.height());
+            if w <= 1 && h <= 1 {
+                break;
+            }
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let mut next = Pixmap::new(nw, nh).expect("mip pixmap");
+            let src = prev.data();
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut acc = [0u32; 4];
+                    let mut n = 0u32;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let (sx, sy) = ((x * 2 + dx).min(w - 1), (y * 2 + dy).min(h - 1));
+                            let o = ((sy * w + sx) * 4) as usize;
+                            for ch in 0..4 {
+                                acc[ch] += src[o + ch] as u32;
+                            }
+                            n += 1;
+                        }
+                    }
+                    let o = ((y * nw + x) * 4) as usize;
+                    for ch in 0..4 {
+                        next.data_mut()[o + ch] = (acc[ch] / n) as u8;
+                    }
+                }
+            }
+            levels.push(next);
+        }
+        Self { levels }
+    }
+
+    /// Muat PNG/JPEG dari file jadi tekstur ber-mip (premultiplied).
+    pub fn load(path: &std::path::Path) -> Result<TextureImage, String> {
+        let img = image::open(path).map_err(|e| format!("tekstur {}: {e}", path.display()))?;
+        let rgba = img.to_rgba8();
+        let (w, h) = (rgba.width(), rgba.height());
+        let mut pm = Pixmap::new(w, h).ok_or("tekstur: ukuran tidak valid")?;
+        for (dst, src) in pm.data_mut().chunks_exact_mut(4).zip(rgba.pixels()) {
+            let a = src[3] as u32;
+            dst[0] = (src[0] as u32 * a / 255) as u8;
+            dst[1] = (src[1] as u32 * a / 255) as u8;
+            dst[2] = (src[2] as u32 * a / 255) as u8;
+            dst[3] = src[3];
+        }
+        Ok(Self::new(pm))
+    }
+
+    pub fn width(&self) -> u32 { self.levels[0].width() }
+    pub fn height(&self) -> u32 { self.levels[0].height() }
+    pub fn mip_levels(&self) -> usize { self.levels.len() }
 }
 
 /// Objek + material. `billboard=true`: quad selalu menghadap kamera
@@ -649,14 +899,30 @@ pub struct StyledObject3D<'a> {
     pub object: Object3D<'a>,
     pub material: Material3D,
     pub billboard: bool,
+    /// Tekstur gambar (PNG/JPEG dimuat sebagai Pixmap) disampel
+    /// bilinear dari `Mesh3D.uvs`, wrap repeat. Warna muka putih +
+    /// tint netral = tekstur apa adanya ter-shading. Menggantikan
+    /// pola prosedural bila terpasang.
+    pub texture_image: Option<&'a Pixmap>,
+    /// Seperti `texture_image` tetapi ber-mip (anti-moire); menang
+    /// bila keduanya terpasang.
+    pub texture: Option<&'a TextureImage>,
 }
 
 impl<'a> StyledObject3D<'a> {
     pub fn new(object: Object3D<'a>) -> Self {
-        Self { object, material: Material3D::default(), billboard: false }
+        Self { object, material: Material3D::default(), billboard: false, texture_image: None, texture: None }
     }
     pub fn with_material(mut self, material: Material3D) -> Self {
         self.material = material;
+        self
+    }
+    pub fn with_texture_image(mut self, image: &'a Pixmap) -> Self {
+        self.texture_image = Some(image);
+        self
+    }
+    pub fn with_texture(mut self, texture: &'a TextureImage) -> Self {
+        self.texture = Some(texture);
         self
     }
     pub fn billboard(mut self) -> Self {
@@ -817,6 +1083,8 @@ struct ClipVert {
     fog: f32,
     world: Vec3,
     local: Vec3,
+    uv: [f32; 2],
+    rgb: (f32, f32, f32),
 }
 
 impl ClipVert {
@@ -826,6 +1094,12 @@ impl ClipVert {
             fog: self.fog + (o.fog - self.fog) * t,
             world: self.world.lerp(o.world, t),
             local: self.local.lerp(o.local, t),
+            uv: [self.uv[0] + (o.uv[0] - self.uv[0]) * t, self.uv[1] + (o.uv[1] - self.uv[1]) * t],
+            rgb: (
+                self.rgb.0 + (o.rgb.0 - self.rgb.0) * t,
+                self.rgb.1 + (o.rgb.1 - self.rgb.1) * t,
+                self.rgb.2 + (o.rgb.2 - self.rgb.2) * t,
+            ),
         }
     }
 }
@@ -870,6 +1144,13 @@ struct PreparedTri {
     local: [Vec3; 3],
     normal: Vec3,
     material: Material3D,
+    emissive: f32,
+    uv: [[f32; 2]; 3],
+    /// Indeks ke daftar tekstur gambar render ini; -1 = tidak ada.
+    tex_img: i32,
+    /// Warna per sudut untuk smooth shading.
+    vert_rgb: [(f32, f32, f32); 3],
+    smooth: bool,
 }
 
 fn hash_cell(x: i32, y: i32, z: i32) -> f32 {
@@ -878,49 +1159,6 @@ fn hash_cell(x: i32, y: i32, z: i32) -> f32 {
         ^ (z.wrapping_mul(1274126177));
     h = (h ^ (h >> 13)).wrapping_mul(1103515245);
     ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0
-}
-
-/// Sampel tekstur prosedural: pengali RGB + pengali alpha.
-fn sample_texture(tex: Texture3D, scale: f32, world: Vec3, local: Vec3, normal: Vec3) -> (f32, f32) {
-    match tex {
-        Texture3D::None => (1.0, 1.0),
-        Texture3D::SoftDisc => {
-            let r2 = (local.x * 2.0).powi(2) + (local.y * 2.0).powi(2);
-            let a = (1.0 - r2).clamp(0.0, 1.0);
-            (1.0, a * a * (3.0 - 2.0 * a))
-        }
-        _ => {
-            // Triplanar sumbu dominan: dua koordinat bidang muka.
-            let (u, v) = if normal.x.abs() >= normal.y.abs() && normal.x.abs() >= normal.z.abs() {
-                (world.z, world.y)
-            } else if normal.y.abs() >= normal.z.abs() {
-                (world.x, world.z)
-            } else {
-                (world.x, world.y)
-            };
-            let (u, v) = (u * scale, v * scale);
-            let m = match tex {
-                Texture3D::Checker => {
-                    if (u.floor() as i32 + v.floor() as i32) & 1 == 0 { 1.0 } else { 0.72 }
-                }
-                Texture3D::Stripes => {
-                    if u.fract() < 0.5 { 1.0 } else { 0.78 }
-                }
-                Texture3D::Brick => {
-                    let row = v.floor();
-                    let uu = u + if (row as i32) & 1 == 0 { 0.0 } else { 0.5 };
-                    let mortar = uu.fract() < 0.06 || v.fract() < 0.10;
-                    if mortar { 0.55 } else { 0.96 }
-                }
-                Texture3D::Noise => {
-                    let (cx, cy) = (u.floor() as i32, v.floor() as i32);
-                    0.82 + 0.30 * hash_cell(cx, cy, 13)
-                }
-                _ => 1.0,
-            };
-            (m, 1.0)
-        }
-    }
 }
 
 /// Pola dari koordinat pola (u,v) yang sudah diskalakan — jalur cepat
@@ -938,6 +1176,75 @@ fn sample_pattern(tex: Texture3D, u: f32, v: f32) -> f32 {
         }
         Texture3D::Noise => 0.82 + 0.30 * hash_cell(u.floor() as i32, v.floor() as i32, 13),
         _ => 1.0,
+    }
+}
+
+/// Pola dari koordinat fixed-point 16.16 -> pengali 0..256 integer.
+/// Menghindari floor/fract float per piksel di jalur opak.
+fn sample_pattern_fixed(tex: Texture3D, u: i32, v: i32) -> i32 {
+    match tex {
+        Texture3D::Checker => {
+            if ((u >> 16) + (v >> 16)) & 1 == 0 { 256 } else { 184 }
+        }
+        Texture3D::Stripes => if (u & 0xffff) < 0x8000 { 256 } else { 200 },
+        Texture3D::Brick => {
+            let row = v >> 16;
+            let uu = u + if row & 1 == 0 { 0 } else { 0x8000 };
+            if (uu & 0xffff) < 3932 || (v & 0xffff) < 6554 { 141 } else { 246 }
+        }
+        Texture3D::Noise => {
+            let h = hash_cell(u >> 16, v >> 16, 13);
+            210 + (h * 77.0) as i32
+        }
+        _ => 256,
+    }
+}
+
+/// Sampel tekstur gambar bilinear, wrap repeat, v OBJ (bawah=0)
+/// dibalik ke koordinat gambar (atas=0). Mengembalikan RGB 0..1
+/// dari piksel premultiplied (tekstur opak diasumsikan).
+fn sample_image(pm: &Pixmap, u: f32, v: f32) -> (f32, f32, f32) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    if w <= 0 || h <= 0 {
+        return (1.0, 1.0, 1.0);
+    }
+    let x = (u - u.floor()) * w as f32 - 0.5;
+    let y = (1.0 - (v - v.floor())) * h as f32 - 0.5;
+    let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let data = pm.data();
+    let tap = |xx: i32, yy: i32| -> (f32, f32, f32) {
+        let o = (((yy.rem_euclid(h)) * w + xx.rem_euclid(w)) * 4) as usize;
+        (data[o] as f32, data[o + 1] as f32, data[o + 2] as f32)
+    };
+    let (a, b, c, d) = (tap(x0, y0), tap(x0 + 1, y0), tap(x0, y0 + 1), tap(x0 + 1, y0 + 1));
+    let mix = |p: f32, q: f32, r: f32, t: f32| {
+        ((p + (q - p) * fx) + ((r + (t - r) * fx) - (p + (q - p) * fx)) * fy) / 255.0
+    };
+    (mix(a.0, b.0, c.0, d.0), mix(a.1, b.1, c.1, d.1), mix(a.2, b.2, c.2, d.2))
+}
+
+#[derive(Clone, Copy)]
+enum ImageRef<'a> {
+    Plain(&'a Pixmap),
+    Mipped(&'a TextureImage),
+}
+
+impl ImageRef<'_> {
+    fn dims(&self) -> (u32, u32) {
+        match self {
+            ImageRef::Plain(pm) => (pm.width(), pm.height()),
+            ImageRef::Mipped(t) => (t.width(), t.height()),
+        }
+    }
+    fn sample(&self, u: f32, v: f32, lod: f32) -> (f32, f32, f32) {
+        match self {
+            ImageRef::Plain(pm) => sample_image(pm, u, v),
+            ImageRef::Mipped(t) => {
+                let level = (lod.round() as i32).clamp(0, t.levels.len() as i32 - 1) as usize;
+                sample_image(&t.levels[level], u, v)
+            }
+        }
     }
 }
 
@@ -966,54 +1273,57 @@ struct ShadowMap {
 
 impl ShadowMap {
     fn sample_uv(&self, u: f32, v: f32, dist: f32) -> f32 {
+        self.sample_uv256(u, v, dist) as f32 / 256.0
+    }
+    /// PCF 3x3 -> faktor terang 0..256. Jalur interior (hampir semua
+    /// piksel) tanpa clamp per tap; tepi peta jatuh ke jalur clamp.
+    fn sample_uv256(&self, u: f32, v: f32, dist: f32) -> i32 {
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-            return 1.0;
+            return 256;
         }
-        let s = self.size as i32;
-        let (cx, cy) = ((u * self.size as f32) as i32, ((1.0 - v) * self.size as f32) as i32);
-        let mut lit = 0.0f32;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let (x, y) = ((cx + dx).clamp(0, s - 1), (cy + dy).clamp(0, s - 1));
-                if dist - self.bias <= self.depth[(y * s + x) as usize] {
-                    lit += 1.0;
+        let size = self.size as i32;
+        let cx = (u * self.size as f32) as i32;
+        let cy = ((1.0 - v) * self.size as f32) as i32;
+        let limit = dist - self.bias;
+        let depth = &self.depth;
+        let mut lit = 0i32;
+        if cx >= 1 && cx + 1 < size && cy >= 1 && cy + 1 < size {
+            let base = (cy * size + cx) as usize;
+            let sz = size as usize;
+            // 9 tap ter-unroll dengan offset baris tetap.
+            lit += (limit <= depth[base - sz - 1]) as i32;
+            lit += (limit <= depth[base - sz]) as i32;
+            lit += (limit <= depth[base - sz + 1]) as i32;
+            lit += (limit <= depth[base - 1]) as i32;
+            lit += (limit <= depth[base]) as i32;
+            lit += (limit <= depth[base + 1]) as i32;
+            lit += (limit <= depth[base + sz - 1]) as i32;
+            lit += (limit <= depth[base + sz]) as i32;
+            lit += (limit <= depth[base + sz + 1]) as i32;
+        } else {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let (x, y) = ((cx + dx).clamp(0, size - 1), (cy + dy).clamp(0, size - 1));
+                    lit += (limit <= depth[(y * size + x) as usize]) as i32;
                 }
             }
         }
-        1.0 - self.strength * (1.0 - lit / 9.0)
+        // 256 - strength*256*(9-lit)/9, dihitung integer.
+        256 - ((self.strength * 256.0) as i32 * (9 - lit) / 9)
     }
     fn coords(&self, world: Vec3) -> (f32, f32, f32) {
         let p = self.view.transform_point(world);
         (p.x / self.extent * 0.5 + 0.5, p.y / self.extent * 0.5 + 0.5, -p.z)
     }
-    fn sample(&self, world: Vec3) -> f32 {
-        let p = self.view.transform_point(world);
-        let u = p.x / self.extent * 0.5 + 0.5;
-        let v = p.y / self.extent * 0.5 + 0.5;
-        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-            return 1.0;
-        }
-        let dist = -p.z;
-        let s = self.size as i32;
-        let (cx, cy) = ((u * self.size as f32) as i32, ((1.0 - v) * self.size as f32) as i32);
-        let mut lit = 0.0f32;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let (x, y) = ((cx + dx).clamp(0, s - 1), (cy + dy).clamp(0, s - 1));
-                let stored = self.depth[(y * s + x) as usize];
-                if dist - self.bias <= stored {
-                    lit += 1.0;
-                }
-            }
-        }
-        1.0 - self.strength * (1.0 - lit / 9.0)
-    }
+
 }
 
 fn build_shadow_map(
     scene: &Scene3D,
     cfg: &Shadow3D,
     tris: &[PreparedTri],
+    threads: usize,
+    mut depth: Vec<f32>,
 ) -> ShadowMap {
     let size = cfg.size.clamp(128, 2048);
     let center = scene.camera.target;
@@ -1021,7 +1331,39 @@ fn build_shadow_map(
     let dist = cfg.extent * 2.5;
     let eye = center + dir * dist;
     let view = Mat4::look_at(eye, center, Vec3::Y);
-    let mut depth = vec![f32::INFINITY; (size * size) as usize];
+    depth.clear();
+    depth.resize((size * size) as usize, f32::INFINITY);
+    // Band baris paralel: tiap band memiliki barisnya sendiri dan
+    // mengiterasi segitiga dalam urutan yang sama -> depth identik
+    // bit-per-bit dengan jalur serial (min per piksel deterministik).
+    let bands = threads.clamp(1, 8).min(size as usize);
+    if bands > 1 {
+        let band_h = size.div_ceil(bands as u32);
+        let chunks: Vec<&mut [f32]> = depth.chunks_mut((band_h * size) as usize).collect();
+        std::thread::scope(|scope| {
+            for (bi, chunk) in chunks.into_iter().enumerate() {
+                let y0 = bi as u32 * band_h;
+                let bh = band_h.min(size - y0);
+                scope.spawn(move || {
+                    shadow_raster_band(chunk, size, y0, bh, cfg, view, tris);
+                });
+            }
+        });
+        return ShadowMap { depth, size, view, extent: cfg.extent, strength: cfg.strength.clamp(0.0, 1.0), bias: cfg.bias };
+    }
+    shadow_raster_band(&mut depth, size, 0, size, cfg, view, tris);
+    ShadowMap { depth, size, view, extent: cfg.extent, strength: cfg.strength.clamp(0.0, 1.0), bias: cfg.bias }
+}
+
+fn shadow_raster_band(
+    depth: &mut [f32],
+    size: u32,
+    band_y0: u32,
+    band_h: u32,
+    cfg: &Shadow3D,
+    view: Mat4,
+    tris: &[PreparedTri],
+) {
     for tri in tris {
         if tri.rgba.3 < 0.999 {
             continue; // hanya opak yang melempar bayangan
@@ -1042,8 +1384,8 @@ fn build_shadow_map(
         }
         let min_x = pts[0].0.min(pts[1].0).min(pts[2].0).floor().max(0.0) as i32;
         let max_x = pts[0].0.max(pts[1].0).max(pts[2].0).ceil().min(size as f32) as i32;
-        let min_y = pts[0].1.min(pts[1].1).min(pts[2].1).floor().max(0.0) as i32;
-        let max_y = pts[0].1.max(pts[1].1).max(pts[2].1).ceil().min(size as f32) as i32;
+        let min_y = pts[0].1.min(pts[1].1).min(pts[2].1).floor().max(band_y0 as f32) as i32;
+        let max_y = pts[0].1.max(pts[1].1).max(pts[2].1).ceil().min((band_y0 + band_h) as f32) as i32;
         let inv_area = 1.0 / area2;
         let sign = area2.signum();
         let dex = [pts[1].1 - pts[2].1, pts[2].1 - pts[0].1, pts[0].1 - pts[1].1];
@@ -1076,7 +1418,7 @@ fn build_shadow_map(
             let dd = dex[0] * pts[0].2 + dex[1] * pts[1].2 + dex[2] * pts[2].2;
             for x in x_start..x_end {
                 let d = dnum * inv_area;
-                let idx = (y * size as i32 + x) as usize;
+                let idx = ((y - band_y0 as i32) * size as i32 + x) as usize;
                 if d < depth[idx] {
                     depth[idx] = d;
                 }
@@ -1084,7 +1426,6 @@ fn build_shadow_map(
             }
         }
     }
-    ShadowMap { depth, size, view, extent: cfg.extent, strength: cfg.strength.clamp(0.0, 1.0), bias: cfg.bias }
 }
 
 /// Raster semua segitiga ke band baris `[y0, y0+band_h)` dari framebuffer.
@@ -1098,10 +1439,18 @@ fn raster_band(
     y0: u32,
     band_h: u32,
     tris: &[PreparedTri],
+    indices: Option<&[u32]>,
     shadow: Option<&ShadowMap>,
+    images: &[ImageRef],
 ) {
     let w = width as i32;
-    for tri in tris {
+    // Binning per band: band hanya menyentuh segitiga yang bbox-nya
+    // memotong band ini (urutan relatif tetap -> piksel identik).
+    let iter: Box<dyn Iterator<Item = &PreparedTri>> = match indices {
+        Some(idx) => Box::new(idx.iter().map(|&i| &tris[i as usize])),
+        None => Box::new(tris.iter()),
+    };
+    for tri in iter {
         let (p0, p1, p2) = (tri.pts[0], tri.pts[1], tri.pts[2]);
         let area2 = (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0);
         if area2.abs() < 1e-9 || !area2.is_finite() {
@@ -1146,8 +1495,9 @@ fn raster_band(
             }
         }
         let dnf_dx = dex[0] * fog_t[0] * iw[0] + dex[1] * fog_t[1] * iw[1] + dex[2] * fog_t[2] * iw[2];
-        let textured = tri.material.texture != Texture3D::None;
-        let shadowed = shadow.is_some() && sa >= 0.999;
+        let has_image = tri.tex_img >= 0;
+        let textured = !has_image && tri.material.texture != Texture3D::None;
+        let shadowed = shadow.is_some() && sa >= 0.999 && tri.emissive < 0.5;
         // Numerator atribut perspective-correct (dunia + lokal).
         let attr_dx = |get: &dyn Fn(usize) -> f32| {
             dex[0] * get(0) * iw[0] + dex[1] * get(1) * iw[1] + dex[2] * get(2) * iw[2]
@@ -1181,7 +1531,7 @@ fn raster_band(
             (fog_rgb.2 * 255.0).round() as u8,
         ];
         let inv_a = 255u32 - flat_bytes[3] as u32;
-        let per_pixel = fog_active || textured || shadowed;
+        let per_pixel = fog_active || textured || shadowed || has_image || tri.smooth;
 
         let bbox_min_x = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i32;
         let bbox_max_x = p0.0.max(p1.0).max(p2.0).ceil().min(w as f32) as i32;
@@ -1223,7 +1573,7 @@ fn raster_band(
                     let mut n = (e[0] + dex[0] * dx0) * iw[0]
                         + (e[1] + dex[1] * dx0) * iw[1]
                         + (e[2] + dex[2] * dx0) * iw[2];
-                    let mut nf = (e[0] + dex[0] * dx0) * fog_t[0] * iw[0]
+                    let nf = (e[0] + dex[0] * dx0) * fog_t[0] * iw[0]
                         + (e[1] + dex[1] * dx0) * fog_t[1] * iw[1]
                         + (e[2] + dex[2] * dx0) * fog_t[2] * iw[2];
                     let (mut ft_cur, ft_step) = if fog_active && x_end > x_start {
@@ -1236,7 +1586,7 @@ fn raster_band(
                     } else {
                         (0.0, 0.0)
                     };
-                    let (mut nwx, mut nwy, mut nwz, mut nlx, mut nly) = if textured || shadowed {
+                    let (nwx, nwy, nwz, nlx, nly) = if textured || shadowed {
                         let base = |get: &dyn Fn(usize) -> f32| {
                             (e[0] + dex[0] * dx0) * get(0) * iw[0]
                                 + (e[1] + dex[1] * dx0) * get(1) * iw[1]
@@ -1254,7 +1604,7 @@ fn raster_band(
                     };
                     // Atribut dunia/lokal linear per span (ujung eksak
                     // perspective-correct): tanpa 5 pembagian per piksel.
-                    let (mut world_cur, world_step, mut local_cur, local_step) =
+                    let (world_cur, world_step, local_cur, local_step) =
                         if textured || shadowed {
                             let len = (x_end - x_start).max(1) as f32;
                             let n_end = n + dn_dx * (len - 1.0);
@@ -1276,6 +1626,22 @@ fn raster_band(
                         } else {
                             (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
                         };
+                    let (mut u_fix, u_fix_step, mut v_fix, v_fix_step) = if textured
+                        && tri.material.texture != Texture3D::SoftDisc
+                    {
+                        let len = (x_end - x_start).max(1) as f32;
+                        let w_end = world_cur + world_step * (len - 1.0);
+                        let (u0, v0) = pattern_coords(tri.material.texture, tri.material.texture_scale, world_cur, local_cur, tri.normal);
+                        let (u1, v1) = pattern_coords(tri.material.texture, tri.material.texture_scale, w_end, local_cur, tri.normal);
+                        (
+                            (u0 * 65536.0) as i32,
+                            ((u1 - u0) / len * 65536.0) as i32,
+                            (v0 * 65536.0) as i32,
+                            ((v1 - v0) / len * 65536.0) as i32,
+                        )
+                    } else {
+                        (0, 0, 0, 0)
+                    };
                     let (mut u_cur, u_step, mut v_cur, v_step) = if textured {
                         let len = (x_end - x_start).max(1) as f32;
                         let w_end = world_cur + world_step * (len - 1.0);
@@ -1300,6 +1666,44 @@ fn raster_band(
                         } else {
                             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                         };
+                    // UV gambar + warna smooth: ujung span eksak
+                    // perspective-correct, linear di antaranya.
+                    let attr_span = |get: &dyn Fn(usize) -> f32| -> (f32, f32) {
+                        let len = (x_end - x_start).max(1) as f32;
+                        let num = |dx: f32| {
+                            (e[0] + dex[0] * dx) * get(0) * iw[0]
+                                + (e[1] + dex[1] * dx) * get(1) * iw[1]
+                                + (e[2] + dex[2] * dx) * get(2) * iw[2]
+                        };
+                        let n0 = n;
+                        let n1 = n + dn_dx * (len - 1.0);
+                        let a0 = if n0.abs() > 1e-12 { num(dx0) / n0 } else { get(0) };
+                        let a1 = if n1.abs() > 1e-12 { num(dx0 + len - 1.0) / n1 } else { a0 };
+                        (a0, (a1 - a0) / len)
+                    };
+                    let (mut iu_cur, iu_step, mut iv_cur, iv_step) = if has_image {
+                        let (a, b) = attr_span(&|i| tri.uv[i][0]);
+                        let (c, d) = attr_span(&|i| tri.uv[i][1]);
+                        (a, b, c, d)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
+                    let (mut rgb_cur, rgb_step) = if tri.smooth {
+                        let (r0, rs) = attr_span(&|i| tri.vert_rgb[i].0);
+                        let (g0, gs) = attr_span(&|i| tri.vert_rgb[i].1);
+                        let (b0, bs) = attr_span(&|i| tri.vert_rgb[i].2);
+                        ((r0, g0, b0), (rs, gs, bs))
+                    } else {
+                        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+                    };
+                    let img_lod = if has_image {
+                        let (tw, th) = images[tri.tex_img as usize].dims();
+                        let du = iu_step.abs() * tw as f32;
+                        let dv = iv_step.abs() * th as f32;
+                        du.max(dv).max(1.0).log2()
+                    } else {
+                        0.0
+                    };
                     let row = ((y - y0 as i32) as u32 * width) as usize;
                     let mut x = x_start;
                     while x < x_end {
@@ -1325,13 +1729,53 @@ fn raster_band(
                                         data[o + 3] = (a256 + (data[o + 3] as u32 * ia + 127) / 255) as u8;
                                     }
                                 }
-                            } else if textured && tri.material.texture != Texture3D::SoftDisc && sa >= 0.999 {
+                            } else if has_image && sa >= 0.999 {
+                                depth[idx] = inv_w;
+                                let (ir, ig, ib) = images[tri.tex_img as usize]
+                                    .sample(iu_cur, iv_cur, img_lod);
+                                let lit256 = if shadowed {
+                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
+                                } else { 256 };
+                                let ft = if fog_active { ft_cur.clamp(0.0, 1.0) } else { 0.0 };
+                                let (br, bg, bb) = if tri.smooth {
+                                    rgb_cur
+                                } else {
+                                    (sr, sg, sb)
+                                };
+                                let mut r = br * ir;
+                                let mut g = bg * ig;
+                                let mut b = bb * ib;
+                                r += (fog_rgb.0 - r) * ft;
+                                g += (fog_rgb.1 - g) * ft;
+                                b += (fog_rgb.2 - b) * ft;
+                                let o = idx * 4;
+                                data[o] = ((r * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
+                                data[o + 1] = ((g * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
+                                data[o + 2] = ((b * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
+                                data[o + 3] = 255;
+                            } else if tri.smooth && !textured && sa >= 0.999 {
+                                depth[idx] = inv_w;
+                                let lit256 = if shadowed {
+                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
+                                } else { 256 };
+                                let ft = if fog_active { ft_cur.clamp(0.0, 1.0) } else { 0.0 };
+                                let (mut r, mut g, mut b) = rgb_cur;
+                                r += (fog_rgb.0 - r) * ft;
+                                g += (fog_rgb.1 - g) * ft;
+                                b += (fog_rgb.2 - b) * ft;
+                                let o = idx * 4;
+                                data[o] = ((r * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
+                                data[o + 1] = ((g * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
+                                data[o + 2] = ((b * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
+                                data[o + 3] = 255;
+                            } else if textured && tri.material.texture != Texture3D::SoftDisc && sa >= 0.999 && !tri.smooth {
                                 // Tekstur opak jalur byte: pola + fog integer.
                                 depth[idx] = inv_w;
-                                let m = sample_pattern(tri.material.texture, u_cur, v_cur);
-                                let m = 1.0 - (1.0 - m) * tri.material.texture_strength.clamp(0.0, 1.0);
+                                let m256_raw = sample_pattern_fixed(tri.material.texture, u_fix, v_fix);
+                                let strength256 = (tri.material.texture_strength.clamp(0.0, 1.0) * 256.0) as i32;
+                                let m = (256 - ((256 - m256_raw) * strength256 >> 8)) as f32 / 256.0;
                                 let lit256 = if shadowed {
-                                    shadow.map(|sm| (sm.sample_uv(su_cur, sv_cur, sd_cur) * 256.0) as i32).unwrap_or(256)
+                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
                                 } else { 256 };
                                 let m256 = (m * 256.0) as i32 * lit256 >> 8;
                                 let ft = if fog_active { (ft_cur.clamp(0.0, 1.0) * 256.0) as i32 } else { 0 };
@@ -1365,7 +1809,18 @@ fn raster_band(
                                     data[o + 3] = flat_bytes[3] + ((data[o + 3] as u32 * inv_a + 127) / 255) as u8;
                                 }
                             } else {
-                                let (mut r, mut g, mut b, mut a) = (sr, sg, sb, sa);
+                                let (mut r, mut g, mut b, mut a) = if tri.smooth {
+                                    (rgb_cur.0, rgb_cur.1, rgb_cur.2, sa)
+                                } else {
+                                    (sr, sg, sb, sa)
+                                };
+                                if has_image {
+                                    let (ir, ig, ib) = images[tri.tex_img as usize]
+                                        .sample(iu_cur, iv_cur, img_lod);
+                                    r *= ir;
+                                    g *= ig;
+                                    b *= ib;
+                                }
                                 if fog_active {
                                     // ft linear per span (ujung eksak
                                     // perspective-correct, tengah aproksimasi
@@ -1376,7 +1831,6 @@ fn raster_band(
                                     b += (fog_rgb.2 - b) * ft;
                                 }
                                 if textured || shadowed {
-                                    let world = world_cur;
                                     if textured {
                                         let (m, am) = if tri.material.texture == Texture3D::SoftDisc {
                                             let r2 = (u_cur * 2.0).powi(2) + (v_cur * 2.0).powi(2);
@@ -1417,15 +1871,29 @@ fn raster_band(
                             }
                         }
                         n += dn_dx;
-                        nf += dnf_dx;
-                        ft_cur += ft_step;
-                        world_cur = world_cur + world_step;
-                        local_cur = local_cur + local_step;
-                        u_cur += u_step;
-                        v_cur += v_step;
-                        su_cur += su_step;
-                        sv_cur += sv_step;
-                        sd_cur += sd_step;
+                        if fog_active {
+                            ft_cur += ft_step;
+                        }
+                        if textured {
+                            u_cur += u_step;
+                            v_cur += v_step;
+                            u_fix += u_fix_step;
+                            v_fix += v_fix_step;
+                        }
+                        if has_image {
+                            iu_cur += iu_step;
+                            iv_cur += iv_step;
+                        }
+                        if tri.smooth {
+                            rgb_cur.0 += rgb_step.0;
+                            rgb_cur.1 += rgb_step.1;
+                            rgb_cur.2 += rgb_step.2;
+                        }
+                        if shadowed {
+                            su_cur += su_step;
+                            sv_cur += sv_step;
+                            sd_cur += sd_step;
+                        }
                         x += 1;
                     }
                 }
@@ -1437,44 +1905,63 @@ fn raster_band(
 
 /// FXAA-lite: haluskan tepi luminansi tinggi dengan campuran tetangga
 /// searah tepi. Satu pass, jauh lebih murah dari ssaa2.
-fn fxaa_lite(pixmap: &mut Pixmap) {
+/// FXAA-lite ring-buffer 3 baris: tanpa salinan framebuffer penuh
+/// (8 MB) dan tanpa plane luminansi (2 MB) per frame — dulu dua
+/// alokasi + salinan itu yang mendominasi biaya FXAA, bukan blend-nya.
+/// Serial: baris y ditulis setelah baris aslinya tersimpan di ring,
+/// baris y+1 belum disentuh. Hasil piksel identik dengan versi lama.
+fn fxaa_lite(pixmap: &mut Pixmap, _threads: usize) {
     let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
     if w < 3 || h < 3 {
         return;
     }
-    let src = pixmap.data().to_vec();
-    // Plane luminansi sekali, bukan 5 tap float per piksel.
-    let lum: Vec<u8> = src
-        .chunks_exact(4)
-        .map(|p| ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8)
-        .collect();
+    let lum_of = |px: &[u8]| -> i32 {
+        ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as i32
+    };
     let data = pixmap.data_mut();
+    let row_bytes = w * 4;
+    // Ring baris asli: prev (y-1), curr (y). Baris y+1 dibaca langsung
+    // dari data (belum ditulis). Luminansi 3 baris ikut berputar.
+    let mut prev: Vec<u8> = data[0..row_bytes].to_vec();
+    let mut curr: Vec<u8> = data[row_bytes..2 * row_bytes].to_vec();
+    let mut lum_prev: Vec<i32> = prev.chunks_exact(4).map(|px| lum_of(px)).collect();
+    let mut lum_curr: Vec<i32> = curr.chunks_exact(4).map(|px| lum_of(px)).collect();
+    let mut lum_next: Vec<i32> = vec![0; w];
     for y in 1..h - 1 {
-        let row = y * w;
+        let next_off = (y + 1) * row_bytes;
+        for (i, l) in lum_next.iter_mut().enumerate() {
+            *l = lum_of(&data[next_off + i * 4..next_off + i * 4 + 4]);
+        }
+        let row_off = y * row_bytes;
         for x in 1..w - 1 {
-            let idx = row + x;
-            let c = lum[idx] as i32;
-            let (l, r, u, d) = (
-                lum[idx - 1] as i32,
-                lum[idx + 1] as i32,
-                lum[idx - w] as i32,
-                lum[idx + w] as i32,
-            );
+            let c = lum_curr[x];
+            let (l, r, u, d) = (lum_curr[x - 1], lum_curr[x + 1], lum_prev[x], lum_next[x]);
             let range = c.max(l).max(r).max(u).max(d) - c.min(l).min(r).min(u).min(d);
             if range < 24 {
                 continue;
             }
-            let (oa, ob) = if (u - d).abs() >= (l - r).abs() {
-                ((idx - w) * 4, (idx + w) * 4)
+            let (oa, ob): ([u8; 4], [u8; 4]) = if (u - d).abs() >= (l - r).abs() {
+                (
+                    prev[x * 4..x * 4 + 4].try_into().unwrap(),
+                    data[next_off + x * 4..next_off + x * 4 + 4].try_into().unwrap(),
+                )
             } else {
-                ((idx - 1) * 4, (idx + 1) * 4)
+                (
+                    curr[(x - 1) * 4..(x - 1) * 4 + 4].try_into().unwrap(),
+                    curr[(x + 1) * 4..(x + 1) * 4 + 4].try_into().unwrap(),
+                )
             };
-            let o = idx * 4;
+            let o = row_off + x * 4;
             for ch in 0..4 {
-                let avg = (src[oa + ch] as u32 + src[ob + ch] as u32) / 2;
-                data[o + ch] = ((src[o + ch] as u32 * 2 + avg) / 3) as u8;
+                let avg = (oa[ch] as u32 + ob[ch] as u32) / 2;
+                data[o + ch] = ((curr[x * 4 + ch] as u32 * 2 + avg) / 3) as u8;
             }
         }
+        // Putar ring: curr -> prev, baris y+1 (asli) -> curr.
+        std::mem::swap(&mut prev, &mut curr);
+        curr.copy_from_slice(&data[next_off..next_off + row_bytes]);
+        std::mem::swap(&mut lum_prev, &mut lum_curr);
+        std::mem::swap(&mut lum_curr, &mut lum_next);
     }
 }
 
@@ -1500,6 +1987,31 @@ pub fn render_scene3d_styled(
     render_scene3d_styled_stats(scene, objects, quality, width, height).0
 }
 
+/// Buffer kerja render yang dipakai ulang antar-frame per thread:
+/// depth 8 MB, shadow depth 4 MB, mask outline 2 MB, segitiga siap
+/// raster, dan buffer prepare tidak lagi dialokasi (+ page-fault)
+/// setiap frame. Isi dibersihkan tiap render; kapasitas yang tinggal.
+/// Aman untuk render paralel per frame (tiap thread punya sendiri)
+/// dan reentransi (panggilan bersarang mendapat scratch baru).
+#[derive(Default)]
+struct RenderScratch {
+    tris: Vec<PreparedTri>,
+    depth: Vec<f32>,
+    shadow_depth: Vec<f32>,
+    mask: Vec<u8>,
+    keys: Vec<(bool, f32)>,
+    order: Vec<usize>,
+    world_buf: Vec<Vec3>,
+    view_buf: Vec<Vec3>,
+    mesh_info: Vec<(*const Mesh3D, Vec3, f32, bool)>,
+    bins: Vec<Vec<u32>>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Option<RenderScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn render_scene3d_styled_stats(
     scene: &Scene3D,
     objects: &[StyledObject3D],
@@ -1507,6 +2019,7 @@ pub fn render_scene3d_styled_stats(
     width: u32,
     height: u32,
 ) -> (Pixmap, RenderStats3D) {
+    let mut scratch = SCRATCH.with(|c| c.borrow_mut().take()).unwrap_or_default();
     let ssaa = scene.ssaa.clamp(1, 4);
     let (w, h) = ((width.max(1)) * ssaa, (height.max(1)) * ssaa);
     let mut pixmap = Pixmap::new(w, h).expect("pixmap scene3d");
@@ -1527,19 +2040,46 @@ pub fn render_scene3d_styled_stats(
     let cam_right = cam_forward.cross(cam.up).normalize();
     let cam_up = cam_right.cross(cam_forward);
 
-    // Kunci urutan dihitung sekali (dulu is_opaque memindai face_colors
-    // di dalam komparator sort — O(n log n × muka)).
-    let keys: Vec<(bool, f32)> = objects
-        .iter()
-        .map(|so| {
-            let o = &so.object;
-            let opaque = o.tint.alpha() >= 0.999
-                && o.mesh.face_colors.iter().all(|c| c.alpha() >= 0.999);
-            let d = o.transform.position - cam.position;
-            (opaque, d.dot(d))
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..objects.len()).collect();
+    // Info per mesh (bola pembatas + opak) di-cache per pointer dalam
+    // Vec linear kecil (~15 mesh unik) — menggantikan HashMap per
+    // frame + pemindaian face_colors per objek di kunci sort.
+    // Dibersihkan tiap frame: pointer mesh frame lalu bisa sudah bebas.
+    scratch.mesh_info.clear();
+    let mut mesh_info = std::mem::take(&mut scratch.mesh_info);
+    let info_of = |mesh_info: &mut Vec<(*const Mesh3D, Vec3, f32, bool)>, mesh: &Mesh3D| {
+        let ptr = mesh as *const Mesh3D;
+        if let Some(e) = mesh_info.iter().find(|e| e.0 == ptr) {
+            return (e.1, e.2, e.3);
+        }
+        let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for p in &mesh.positions {
+            lo.x = lo.x.min(p.x); lo.y = lo.y.min(p.y); lo.z = lo.z.min(p.z);
+            hi.x = hi.x.max(p.x); hi.y = hi.y.max(p.y); hi.z = hi.z.max(p.z);
+        }
+        let (center, radius) = if mesh.positions.is_empty() {
+            (Vec3::ZERO, 0.0)
+        } else {
+            let c = (lo + hi) * 0.5;
+            let r = mesh.positions.iter().map(|p| (*p - c).length()).fold(0.0f32, f32::max);
+            (c, r)
+        };
+        let opaque = mesh.face_colors.iter().all(|c| c.alpha() >= 0.999);
+        mesh_info.push((ptr, center, radius, opaque));
+        (center, radius, opaque)
+    };
+    let mut keys = std::mem::take(&mut scratch.keys);
+    keys.clear();
+    for so in objects {
+        let o = &so.object;
+        let (_, _, mesh_opaque) = info_of(&mut mesh_info, o.mesh);
+        let opaque = o.tint.alpha() >= 0.999 && mesh_opaque;
+        let d = o.transform.position - cam.position;
+        keys.push((opaque, d.dot(d)));
+    }
+    let mut order = std::mem::take(&mut scratch.order);
+    order.clear();
+    order.extend(0..objects.len());
     order.sort_by(|&a, &b| {
         match (keys[a].0, keys[b].0) {
             (true, false) => std::cmp::Ordering::Less,
@@ -1549,15 +2089,30 @@ pub fn render_scene3d_styled_stats(
         }
     });
 
-    // Cache batas mesh per pointer (frustum cull objek).
-    let mut bounds_cache: std::collections::HashMap<*const Mesh3D, (Vec3, f32)> =
-        std::collections::HashMap::new();
     let tan_y = 1.0 / f;
     let tan_x = tan_y * aspect;
 
-    let mut tris: Vec<PreparedTri> = Vec::with_capacity(objects.len() * 8);
-    let mut world_buf: Vec<Vec3> = Vec::new();
-    let mut view_buf: Vec<Vec3> = Vec::new();
+    let mut tris = std::mem::take(&mut scratch.tris);
+    tris.clear();
+    if tris.capacity() < objects.len() * 8 {
+        tris.reserve(objects.len() * 8 - tris.capacity());
+    }
+    let mut world_buf = std::mem::take(&mut scratch.world_buf);
+    let mut view_buf = std::mem::take(&mut scratch.view_buf);
+
+    // Tekstur gambar unik render ini (per pointer).
+    let mut images: Vec<ImageRef> = Vec::new();
+    for so in objects {
+        if let Some(tex) = so.texture {
+            if !images.iter().any(|e| matches!(e, ImageRef::Mipped(t) if std::ptr::eq(*t, tex))) {
+                images.push(ImageRef::Mipped(tex));
+            }
+        } else if let Some(img) = so.texture_image {
+            if !images.iter().any(|e| matches!(e, ImageRef::Plain(t) if std::ptr::eq(*t, img))) {
+                images.push(ImageRef::Plain(img));
+            }
+        }
+    }
 
     for &oi in &order {
         let so = &objects[oi];
@@ -1565,23 +2120,7 @@ pub fn render_scene3d_styled_stats(
         stats.triangles_in += obj.mesh.indices.len();
 
         // Frustum cull bola pembatas di ruang pandang.
-        let (center_local, radius_local) = *bounds_cache
-            .entry(obj.mesh as *const Mesh3D)
-            .or_insert_with(|| {
-                let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
-                let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-                for p in &obj.mesh.positions {
-                    lo.x = lo.x.min(p.x); lo.y = lo.y.min(p.y); lo.z = lo.z.min(p.z);
-                    hi.x = hi.x.max(p.x); hi.y = hi.y.max(p.y); hi.z = hi.z.max(p.z);
-                }
-                if obj.mesh.positions.is_empty() {
-                    (Vec3::ZERO, 0.0)
-                } else {
-                    let c = (lo + hi) * 0.5;
-                    let r = obj.mesh.positions.iter().map(|p| (*p - c).length()).fold(0.0f32, f32::max);
-                    (c, r)
-                }
-            });
+        let (center_local, radius_local, _) = info_of(&mut mesh_info, obj.mesh);
         let scale_max = obj.transform.scale.x.abs()
             .max(obj.transform.scale.y.abs())
             .max(obj.transform.scale.z.abs());
@@ -1657,13 +2196,41 @@ pub fn render_scene3d_styled_stats(
             if rgba.3 <= 0.001 {
                 continue;
             }
+            // Smooth shading: shade per sudut dengan normal vertex
+            // (transform arah model; skala non-uniform = aproksimasi).
+            let smooth = so.material.smooth
+                && obj.mesh.normals.len() == obj.mesh.positions.len()
+                && !so.billboard;
+            let vert_rgb = if smooth {
+                let model = obj.transform.matrix();
+                let shade_at = |i: usize, wp: Vec3| {
+                    let mut n = model.transform_dir(obj.mesh.normals[i]).normalize();
+                    if n == Vec3::ZERO {
+                        n = normal;
+                    }
+                    if !facing {
+                        n = -n;
+                    }
+                    let vd = (cam.position - wp).normalize();
+                    let c = shade_color(
+                        base, obj.tint, &scene.light, light_dir, n, obj.emissive,
+                        &so.material, vd, quality.hemisphere,
+                        &quality.point_lights, wp,
+                    );
+                    (c.0, c.1, c.2)
+                };
+                [shade_at(i0, w0), shade_at(i1, w1), shade_at(i2, w2)]
+            } else {
+                [(rgba.0, rgba.1, rgba.2); 3]
+            };
+            let uv_of = |i: usize| obj.mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
             let fog_of = |p: Vec3| scene.fog.as_ref().map(|fg| fog_factor(fg, -p.z)).unwrap_or(0.0);
             let verts = [
-                ClipVert { pos: v0, fog: fog_of(v0), world: w0, local: obj.mesh.positions[i0] },
-                ClipVert { pos: v1, fog: fog_of(v1), world: w1, local: obj.mesh.positions[i1] },
-                ClipVert { pos: v2, fog: fog_of(v2), world: w2, local: obj.mesh.positions[i2] },
+                ClipVert { pos: v0, fog: fog_of(v0), world: w0, local: obj.mesh.positions[i0], uv: uv_of(i0), rgb: vert_rgb[0] },
+                ClipVert { pos: v1, fog: fog_of(v1), world: w1, local: obj.mesh.positions[i1], uv: uv_of(i1), rgb: vert_rgb[1] },
+                ClipVert { pos: v2, fog: fog_of(v2), world: w2, local: obj.mesh.positions[i2], uv: uv_of(i2), rgb: vert_rgb[2] },
             ];
-            let dummy = ClipVert { pos: Vec3::ZERO, fog: 0.0, world: Vec3::ZERO, local: Vec3::ZERO };
+            let dummy = ClipVert { pos: Vec3::ZERO, fog: 0.0, world: Vec3::ZERO, local: Vec3::ZERO, uv: [0.0, 0.0], rgb: (0.0, 0.0, 0.0) };
             let mut buf_a = [dummy; 8];
             let mut buf_b = [dummy; 8];
             let na = clip_plane(&verts, &mut buf_a, |p| -p.z - near);
@@ -1702,18 +2269,30 @@ pub fn render_scene3d_styled_stats(
                     local: [poly[idxs[0]].local, poly[idxs[1]].local, poly[idxs[2]].local],
                     normal,
                     material: so.material,
+                    emissive: obj.emissive,
+                    uv: [poly[idxs[0]].uv, poly[idxs[1]].uv, poly[idxs[2]].uv],
+                    tex_img: images.iter().position(|e| match (e, so.texture, so.texture_image) {
+                        (ImageRef::Mipped(t), Some(tex), _) => std::ptr::eq(*t, tex),
+                        (ImageRef::Plain(t), None, Some(img)) => std::ptr::eq(*t, img),
+                        _ => false,
+                    }).map(|i| i as i32).unwrap_or(-1),
+                    vert_rgb: [poly[idxs[0]].rgb, poly[idxs[1]].rgb, poly[idxs[2]].rgb],
+                    smooth,
                 });
             }
         }
     }
     stats.triangles_prepared = tris.len();
 
-    let shadow_map = quality.shadows.as_ref().map(|cfg| build_shadow_map(scene, cfg, &tris));
-
-    let mut depth = vec![0.0f32; (w * h) as usize];
     let threads = quality.threads.clamp(1, 8).min(h.max(1) as usize);
+    let shadow_buf = std::mem::take(&mut scratch.shadow_depth);
+    let mut shadow_map = quality.shadows.as_ref().map(|cfg| build_shadow_map(scene, cfg, &tris, threads, shadow_buf));
+
+    let mut depth = std::mem::take(&mut scratch.depth);
+    depth.clear();
+    depth.resize((w * h) as usize, 0.0);
     if threads <= 1 {
-        raster_band(pixmap.data_mut(), &mut depth, w, 0, h, &tris, shadow_map.as_ref());
+        raster_band(pixmap.data_mut(), &mut depth, w, 0, h, &tris, None, shadow_map.as_ref(), &images);
     } else {
         let band_h = h.div_ceil(threads as u32);
         let data_chunks: Vec<&mut [u8]> = pixmap
@@ -1723,51 +2302,130 @@ pub fn render_scene3d_styled_stats(
         let depth_chunks: Vec<&mut [f32]> = depth
             .chunks_mut((band_h * w) as usize)
             .collect();
+        // Binning segitiga ke band berdasarkan bbox y.
+        let mut bins = std::mem::take(&mut scratch.bins);
+        bins.resize_with(data_chunks.len(), Vec::new);
+        for bin in bins.iter_mut() { bin.clear(); }
+        for (ti, tri) in tris.iter().enumerate() {
+            let lo = tri.pts[0].1.min(tri.pts[1].1).min(tri.pts[2].1).floor().max(0.0) as u32;
+            let hi = tri.pts[0].1.max(tri.pts[1].1).max(tri.pts[2].1).ceil().clamp(0.0, h as f32) as u32;
+            if lo >= hi { continue; }
+            let b0 = (lo / band_h) as usize;
+            let b1 = ((hi - 1) / band_h) as usize;
+            for bin in bins.iter_mut().take(b1 + 1).skip(b0) {
+                bin.push(ti as u32);
+            }
+        }
         std::thread::scope(|scope| {
             for (bi, (dc, zc)) in data_chunks.into_iter().zip(depth_chunks).enumerate() {
                 let y0 = bi as u32 * band_h;
                 let bh = band_h.min(h - y0);
                 let tris_ref = &tris;
+                let bin_ref = &bins[bi];
                 let shadow_ref = shadow_map.as_ref();
+                let images_ref = &images;
                 scope.spawn(move || {
-                    raster_band(dc, zc, w, y0, bh, tris_ref, shadow_ref);
+                    raster_band(dc, zc, w, y0, bh, tris_ref, Some(bin_ref), shadow_ref, images_ref);
                 });
             }
         });
+        scratch.bins = bins;
     }
 
-    // Outline siluet dari depth buffer.
+    // Outline siluet dari depth buffer. Mask tepi dihitung dari
+    // data+depth bersama (baca saja), lalu diterapkan per band:
+    // identik dengan serial untuk jumlah thread berapa pun.
     let outline = scene.outline.clamp(0.0, 1.0);
     if outline > 0.001 {
         let keep = 1.0 - outline;
-        let data = pixmap.data_mut();
         let wu = w as usize;
-        for y in 0..h as usize {
-            let row = y * wu;
-            for x in 0..wu {
-                let idx = row + x;
-                if data[idx * 4 + 3] == 0 {
-                    continue;
+        let hu = h as usize;
+        let mut mask = std::mem::take(&mut scratch.mask);
+        mask.clear();
+        mask.resize(wu * hu, 0);
+        {
+            let data = pixmap.data();
+            let edge_rows = |mask: &mut [u8], y0: usize, rows: usize| {
+                for yy in 0..rows {
+                    let y = y0 + yy;
+                    let row = y * wu;
+                    for x in 0..wu {
+                        let idx = row + x;
+                        if data[idx * 4 + 3] == 0 {
+                            continue;
+                        }
+                        let d = depth[idx];
+                        let thresh = d * 0.9174 - 0.0018;
+                        let edge = x + 1 >= wu
+                            || data[(idx + 1) * 4 + 3] == 0
+                            || depth[idx + 1] < thresh
+                            || y + 1 >= hu
+                            || data[(idx + wu) * 4 + 3] == 0
+                            || depth[idx + wu] < thresh;
+                        if edge {
+                            mask[yy * wu + x] = 1;
+                        }
+                    }
                 }
-                let d = depth[idx];
-                let thresh = d * 0.9174 - 0.0018; // d > dn*1.09+0.002 <=> dn < thresh
-                let edge = x + 1 >= wu
-                    || data[(idx + 1) * 4 + 3] == 0
-                    || depth[idx + 1] < thresh
-                    || y + 1 >= h as usize
-                    || data[(idx + wu) * 4 + 3] == 0
-                    || depth[idx + wu] < thresh;
-                if edge {
-                    data[idx * 4] = (data[idx * 4] as f32 * keep) as u8;
-                    data[idx * 4 + 1] = (data[idx * 4 + 1] as f32 * keep) as u8;
-                    data[idx * 4 + 2] = (data[idx * 4 + 2] as f32 * keep) as u8;
-                }
+            };
+            if threads > 1 {
+                let band_h = hu.div_ceil(threads);
+                std::thread::scope(|scope| {
+                    for (bi, chunk) in mask.chunks_mut(band_h * wu).enumerate() {
+                        let y0 = bi * band_h;
+                        let rows = band_h.min(hu - y0);
+                        scope.spawn(move || edge_rows(chunk, y0, rows));
+                    }
+                });
+            } else {
+                edge_rows(&mut mask, 0, hu);
             }
         }
+        let apply_rows = |data: &mut [u8], mask: &[u8]| {
+            for (i, &m) in mask.iter().enumerate() {
+                if m == 1 {
+                    data[i * 4] = (data[i * 4] as f32 * keep) as u8;
+                    data[i * 4 + 1] = (data[i * 4 + 1] as f32 * keep) as u8;
+                    data[i * 4 + 2] = (data[i * 4 + 2] as f32 * keep) as u8;
+                }
+            }
+        };
+        if threads > 1 {
+            let band_h = hu.div_ceil(threads);
+            let mask_ref = &mask;
+            std::thread::scope(|scope| {
+                for (bi, chunk) in pixmap.data_mut().chunks_mut(band_h * wu * 4).enumerate() {
+                    let m = &mask_ref[bi * band_h * wu..((bi + 1) * band_h * wu).min(wu * hu)];
+                    scope.spawn(move || apply_rows(chunk, m));
+                }
+            });
+        } else {
+            apply_rows(pixmap.data_mut(), &mask);
+        }
+        scratch.mask = mask;
     }
     if quality.fxaa {
-        fxaa_lite(&mut pixmap);
+        fxaa_lite(&mut pixmap, threads);
     }
+    scratch.tris = tris;
+    scratch.depth = depth;
+    scratch.keys = keys;
+    scratch.order = order;
+    scratch.world_buf = world_buf;
+    scratch.view_buf = view_buf;
+    scratch.mesh_info = mesh_info;
+    if let Some(sm) = shadow_map.as_mut() {
+        scratch.shadow_depth = std::mem::take(&mut sm.depth);
+    } else if scratch.shadow_depth.is_empty() {
+        // shadow_buf tidak terpakai frame ini; kapasitasnya sudah
+        // berpindah ke shadow_map=None, jadi biarkan kosong.
+    }
+    SCRATCH.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(scratch);
+        }
+    });
     (pixmap, stats)
 }
 
@@ -2244,5 +2902,98 @@ mod tests {
         let after = render_scene3d_styled(&dark, &objs, &q, 160, 160);
         assert!(px(&after, 80, 80)[0] > px(&before, 80, 80)[0] + 40,
                 "point light menerangi: {:?} -> {:?}", px(&before, 80, 80), px(&after, 80, 80));
+    }
+    #[test]
+    fn obj_parse_uv_normal_negatif_dan_error() {
+        let obj = "# kubus mini satu muka quad + segitiga
+v -1 -1 0
+v 1 -1 0
+v 1 1 0
+v -1 1 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 1
+f 1/1/1 2/2/1 3/3/1 4/4/1
+f -4/-4/1 -2/-2/1 -1/-1/1
+";
+        let mesh = Mesh3D::from_obj_str(obj, rgb(255, 255, 255)).unwrap();
+        assert_eq!(mesh.indices.len(), 3, "quad fan 2 + segitiga 1");
+        assert_eq!(mesh.uvs.len(), mesh.positions.len());
+        assert_eq!(mesh.normals.len(), mesh.positions.len());
+        assert!(Mesh3D::from_obj_str("v 0 0 0\nf 1 2 3\n", rgb(0, 0, 0)).is_err());
+        assert!(Mesh3D::from_obj_str("# kosong\n", rgb(0, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn tekstur_gambar_uv_dan_smooth_sphere() {
+        // Tekstur checker 2x2 merah/biru.
+        let mut tex = Pixmap::new(2, 2).unwrap();
+        tex.data_mut().copy_from_slice(&[
+            255, 0, 0, 255, 0, 0, 255, 255,
+            0, 0, 255, 255, 255, 0, 0, 255,
+        ]);
+        let quad = Mesh3D::quad(2.0, 2.0, rgb(255, 255, 255));
+        let mut scene = scene_cam(Vec3::new(0.0, 0.0, 5.0));
+        scene.light = Light3D { direction: Vec3::new(0.0, 0.0, 1.0), ambient: 1.0, ..Default::default() };
+        let objs = [StyledObject3D::new(Object3D::new(&quad, Transform3D::identity()))
+            .with_texture_image(&tex)];
+        let pm = render_scene3d_styled(&scene, &objs, &Quality3D::default(), 160, 160);
+        let has_red = pm.data().chunks_exact(4).any(|p| p[0] > 180 && p[2] < 80);
+        let has_blue = pm.data().chunks_exact(4).any(|p| p[2] > 180 && p[0] < 80);
+        assert!(has_red && has_blue, "checker gambar tampil dua warna");
+
+        // Smooth sphere: gradasi lebih halus dari flat (lebih banyak
+        // nilai kecerahan unik di baris tengah).
+        let sphere = Mesh3D::sphere(1.0, 18, 12, rgb(220, 220, 220));
+        let s2 = scene_cam(Vec3::new(0.0, 0.0, 5.0));
+        let flat = render_scene3d_pixmap(&s2, &[Object3D::new(&sphere, Transform3D::identity())], 200, 200);
+        let smooth = render_scene3d_styled(&s2,
+            &[StyledObject3D::new(Object3D::new(&sphere, Transform3D::identity()))
+                .with_material(Material3D::default().smooth())],
+            &Quality3D::default(), 200, 200);
+        let uniq = |pm: &Pixmap| {
+            let mut v: Vec<u8> = (40..160).map(|x| px(pm, x, 100)[0]).collect();
+            v.sort_unstable();
+            v.dedup();
+            v.len()
+        };
+        assert!(uniq(&smooth) > uniq(&flat) + 8,
+                "smooth gradasi: flat {} smooth {}", uniq(&flat), uniq(&smooth));
+        assert_eq!(px(&smooth, 100, 100)[3], 255);
+    }
+
+    #[test]
+    fn final_threads_deterministik_dengan_semua_fitur() {
+        // Scene gabungan: tekstur gambar + smooth + shadow + fxaa +
+        // outline + billboard; threads 1/2/4 harus identik piksel.
+        let mut tex = Pixmap::new(4, 4).unwrap();
+        for (i, pxb) in tex.data_mut().chunks_exact_mut(4).enumerate() {
+            pxb.copy_from_slice(&[(i * 37 % 256) as u8, (i * 91 % 256) as u8, 200, 255]);
+        }
+        let ground = Mesh3D::plane_rect(16.0, 16.0, rgb(255, 255, 255));
+        let sphere = Mesh3D::sphere(1.1, 20, 14, rgb(230, 170, 90));
+        let disc = Mesh3D::quad(1.0, 1.0, crate::rgba(240, 240, 255, 160));
+        let mut scene = Scene3D::new(Camera3D::new(Vec3::new(3.0, 3.5, 8.0), Vec3::ZERO));
+        scene.background = Some(rgb(240, 210, 180));
+        scene.outline = 0.25;
+        scene.fog = Some(Fog3D { color: rgb(240, 210, 180), start: 10.0, end: 40.0 });
+        let objs = [
+            StyledObject3D::new(Object3D::new(&ground, Transform3D::identity()))
+                .with_texture_image(&tex),
+            StyledObject3D::new(Object3D::new(&sphere, Transform3D::at(0.0, 1.2, 0.0)))
+                .with_material(Material3D::default().smooth()),
+            StyledObject3D::new(Object3D::new(&disc, Transform3D::at(1.5, 2.0, 0.0).scaled(2.0, 2.0, 1.0)))
+                .with_material(Material3D::textured(Texture3D::SoftDisc, 1.0)).billboard(),
+        ];
+        let mut q1 = Quality3D::final_quality();
+        let a = render_scene3d_styled(&scene, &objs, &q1, 320, 480);
+        q1.threads = 2;
+        let b = render_scene3d_styled(&scene, &objs, &q1, 320, 480);
+        q1.threads = 4;
+        let c = render_scene3d_styled(&scene, &objs, &q1, 320, 480);
+        assert_eq!(a.data(), b.data(), "threads1 == threads2");
+        assert_eq!(a.data(), c.data(), "threads1 == threads4");
     }
 }

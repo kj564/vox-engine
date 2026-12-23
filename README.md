@@ -3,9 +3,57 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.5.1). The core that our own production needs is
+> Status: **alpha** (v0.6.0). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
+
+
+## v0.6.0 — big update lanjutan (2026-12-23)
+
+Iterasi terukur dari profil `final_quality` (`examples/profile_final.rs`,
+scene kota demo 1080×1920, 503 objek, min dari 5 putaran; VM bersama
+1,5 CPU sehingga angka absolut berisik — delta dalam-run yang dipakai):
+baseline v0.5.1 styled+hemi+point 90,0 ms/frame, +FXAA +25,3,
++shadow-map +52,3 (tidak tergantung ukuran peta 256–1024: yang mahal
+sampling PCF per piksel, bukan build), final threads1 176,7,
+threads2 126,9, threads4 194,3 (oversubscribe di VM kecil).
+
+- **Paralel deterministik semua tahap final**: shadow-build, raster
+  (binning segitiga per band), outline, dan FXAA kini mengikuti
+  `Quality3D.threads`; checksum piksel identik threads 1/2/4
+  (dites, termasuk scene gabungan tekstur+smooth+shadow+FXAA).
+- **Sampling shadow PCF integer**: jalur interior tanpa clamp per tap,
+  faktor terang 0..256; jendela emissive tidak lagi menerima bayangan.
+  Delta shadow +52,3 → ±+34 ms. **FXAA ring-buffer 3 baris**: tanpa
+  salinan framebuffer 8 MB + plane luminansi 2 MB per frame;
+  delta FXAA +25,3 → ±+14 ms. Pola tekstur prosedural fixed-point
+  16.16 di jalur opak; increment atribut tak terpakai per piksel dibuang.
+- **Scratch reuse per thread**: depth/shadow-depth/mask/segitiga/buffer
+  prepare tidak dialokasi ulang per frame; info mesh (bounds+opak)
+  cache Vec linear menggantikan HashMap + scan `face_colors` per objek.
+  Hasil terukur jalur final threads1 ±177 → ±157 ms/frame dan
+  threads2 ±127 → ±111 ms/frame pada run yang sama-sama terbebani.
+- **Loader OBJ** (`Mesh3D::from_obj_str`/`from_obj_file`): `v`/`vt`/`vn`/`f`,
+  indeks negatif, poligon fan, error ber-nomor baris;
+  `compute_smooth_normals` untuk OBJ tanpa `vn`.
+- **Tekstur gambar UV**: `Mesh3D.uvs` (primitif kini ber-UV),
+  `StyledObject3D::with_texture_image(&Pixmap)` bilinear wrap-repeat,
+  dan `TextureImage` ber-mip chain (`TextureImage::load` PNG/JPEG)
+  anti-moire untuk jalan/dinding miring.
+- **Smooth shading** (`Material3D::smooth()` + `Mesh3D.normals`):
+  shade per sudut terinterpolasi; sphere/cylinder/cone ber-normal
+  vertex. Biaya per piksel hanya objek smooth.
+- Demo: `cargo run --release --example big_update_v060` — kota v0.5
+  plus rumah OBJ bertekstur bata, gedung bata + aspal ber-mip, pohon
+  smooth; video 6 dtk cache segmen (run kedua reuse 6/6, 0,8 dtk).
+- Tes 45 → 48. API lama kompatibel; `Mesh3D` mendapat field
+  `uvs`/`normals` (konstruksi struct-literal lama perlu dua field itu).
+
+Sisa bottleneck jujur: raster tekstur prosedural + sampling shadow
+masih mendominasi jalur final 1-thread; threads4 tidak membantu di
+VM 1,5 CPU (threads2 titik manisnya, render video paralel per frame
+sebaiknya tetap `threads: 1` per frame). Belum ada: skinning/animasi
+tulang, PBR, shadow point-light, trilinear (mip bilinear saja).
 
 
 ## v0.5.0 — big update 3D (2026-12-23)
@@ -127,7 +175,7 @@ features are done, the rest is mapped, not claimed.
 | GIF | ✅ | `render_gif()` one-pass palettegen; crab demo GIF |
 | Codecs H264/H265/VP8/VP9/ProRes | ✅ | Anything ffmpeg encodes; demo is H264 crf 18 |
 | Transparent video (alpha) | ✅ | `render_alpha_video()` VP9 yuva WebM / ProRes 4444 MOV; corner alpha 0 verified |
-| 3D (@remotion/three) | 🟡 | `scene3d` software rasterizer (v0.4): perspective camera orbit/look-at, z-buffer 1/w, near/far clipping, flat Lambert + emissive, per-vertex fog, depth-silhouette outline, SSAA opt-in; cube/cuboid/plane/quad/cylinder meshes, composited into Canvas (transform/clip/alpha honored). No textures/UV, shadows, or model loader yet — see `examples/in_this_town.rs` + `bench_3d` |
+| 3D (@remotion/three) | 🟡 | `scene3d` software rasterizer (v0.4): perspective camera orbit/look-at, z-buffer 1/w, near/far clipping, flat Lambert + emissive, per-vertex fog, depth-silhouette outline, SSAA opt-in; cube/cuboid/plane/quad/cylinder meshes, composited into Canvas (transform/clip/alpha honored). v0.5–0.6: procedural + image textures/UV with mipmaps, shadow-map PCF, OBJ loader, smooth shading — see `examples/big_update_v060.rs` + `profile_final` |
 | Lottie | ➖ | Our assets are layered SVG/PNG |
 | Skia (@remotion/skia) | ✅ | tiny-skia is the same rasterizer family |
 | Tailwind/CSS styling | ➖ | No DOM; styling lives in drawing code |
