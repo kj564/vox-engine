@@ -195,8 +195,39 @@ fn scene_at(time: f32, ssaa: u32) -> Scene3D {
 
 fn main() {
     let town = build_town();
+    if std::env::var("VOX_BENCH_PROFILE").is_ok() { profile_matrix(&town); return; }
     bench(&town, 540, 960, 1, 120);
     bench(&town, 1080, 1920, 1, 60);
     bench(&town, 1080, 1920, 2, 24);
     bench_outline(&town, 540, 960, 1, 120, 0.3);
+}
+
+// Matriks profil ditambahkan v0.5: dijalankan bila VOX_BENCH_PROFILE=1.
+#[allow(dead_code)]
+fn profile_matrix(town: &Town) {
+    let run = |label: &str, mut scene: Scene3D, extra_alpha: usize, frames: u32| {
+        let steam = Mesh3D::quad(1.6, 1.6, rgba(230, 235, 245, 70));
+        let mut total = 0usize;
+        let start = Instant::now();
+        for i in 0..frames {
+            let time = i as f32 / 24.0;
+            let mut objs = frame_objects(town, time);
+            for k in 0..extra_alpha {
+                let z = -4.0 - (k % 12) as f32 * 2.2;
+                objs.push(Object3D::new(&steam, Transform3D::at((k % 5) as f32 - 2.0, 1.6 + (k % 3) as f32, z)));
+            }
+            total = objs.len();
+            scene.camera = scene_at(time, scene.ssaa).camera;
+            std::hint::black_box(render_scene3d_pixmap(&scene, &objs, 1080, 1920));
+        }
+        println!("profile {label}: {:.2} ms/frame ({} frame, {} objek)", start.elapsed().as_secs_f32()*1000.0/frames as f32, frames, total);
+    };
+    let base = scene_at(0.0, 1);
+    run("base fog ssaa1", base.clone(), 0, 40);
+    let mut s = base.clone(); s.fog = None; run("tanpa fog", s, 0, 40);
+    let mut s = base.clone(); s.cull_backfaces = false; run("tanpa backface cull", s, 0, 40);
+    let mut s = base.clone(); s.outline = 0.3; run("outline 0.3", s, 0, 40);
+    run("alpha steam x60", base.clone(), 60, 40);
+    run("alpha steam x240", base.clone(), 240, 40);
+    let mut s = base.clone(); s.ssaa = 2; run("ssaa2", s, 0, 12);
 }

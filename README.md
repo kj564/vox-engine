@@ -3,9 +3,45 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.3.5). The core that our own production needs is
+> Status: **alpha** (v0.5.0). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
+
+
+## v0.5.0 — big update 3D (2026-12-23)
+
+Renderer 3D ditulis ulang di jalur panasnya, API lama tetap kompatibel
+(`Object3D`/`Scene3D`/`render_scene3d_pixmap` tidak berubah bentuk):
+
+- **Span rasterizer**: piksel di luar segitiga tidak disentuh lagi
+  (dulu seluruh bounding box dipindai — sumber mahalnya alpha/uap).
+  Kota bench 491 objek 1080×1920 ssaa1: **73,6 → 15,8 ms/frame**;
+  ssaa2 300,9 → 103,6; alpha steam ×240 219,9 → 52,8.
+- **Frustum culling** bola pembatas per objek + statistik render
+  (`render_scene3d_styled_stats`), segitiga subpiksel dibuang,
+  clip tanpa alokasi, kunci sort dihitung sekali.
+- **Material & tekstur prosedural** (`StyledObject3D`/`Material3D`):
+  checker/brick/stripes/noise triplanar tanpa aset/UV, specular
+  Blinn-Phong, ambient hemisferik.
+- **Shadow-map directional PCF** (`Quality3D::final_quality`) —
+  bayangan nyata menggantikan blob.
+- **Billboard SoftDisc** untuk uap/asap/glow: alpha radial murah
+  menggantikan ellipsoid alpha.
+- **FXAA-lite** post-pass (+~8 ms) sebagai pengganti ssaa2 (+~88 ms),
+  raster band multi-thread untuk still/preview.
+- **Pipeline segmen** (metode cache segmen closed-GOP terinspirasi
+  vibe-edit, MIT): `render_video_segments` — shot dirender sekali ke
+  cache ber-hash, revisi satu shot hanya me-render segmen itu lalu
+  join `-c:v copy`; `render_preview_range`, `render_contact_sheet`
+  audit QA, `bench_frame_cost` sebelum render penuh.
+- Demo: `cargo run --release --example big_update_3d`
+  (still sebelum/sesudah, bench kualitas, bukti cache segmen).
+- Tes 39 → 44.
+
+Catatan REA: Tesseract (mirage-hq) lisensinya proprietari anti-kompetisi
+dan anti-RE — tidak ada materi/tekniknya yang dipakai di update ini;
+semua teknik grafika generik dari pengetahuan umum. vibe-edit MIT,
+metode pipeline diadaptasi dengan atribusi di `src/lib.rs`.
 
 ## Why
 

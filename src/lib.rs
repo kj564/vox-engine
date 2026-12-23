@@ -3219,3 +3219,289 @@ mod tests {
     }
 
 }
+
+// ---------- Pipeline segmen + preview + audit (v0.5) ----------
+//
+// Pelajaran pipeline dari vibe-edit (MIT, Payton Bilodeau — metode
+// cache segmen closed-GOP + preview range diadaptasi, bukan kode disalin):
+// episode dipecah per shot, tiap shot di-encode sekali ke segmen cache
+// ber-hash parameter, revisi satu shot hanya me-render segmen itu lalu
+// join `-c:v copy`. Render pertama sama mahalnya; iterasi berikutnya
+// runtuh biayanya — persis pola perbaikan episode kita.
+
+/// Satu segmen (shot) episode. `cache_key` harus memuat semua yang
+/// memengaruhi piksel shot ini: parameter scene/kamera/cast/FX/subtitle
+/// + versi subsistem yang relevan. Berubah = segmen dirender ulang.
+#[derive(Clone, Debug)]
+pub struct SegmentSpec {
+    pub id: String,
+    pub start_frame: u32,
+    pub frames: u32,
+    pub cache_key: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SegmentStats {
+    pub rendered: usize,
+    pub reused: usize,
+    pub frames_rendered: u32,
+    pub frames_total: u32,
+}
+
+fn fnv1a128(data: &[u8]) -> String {
+    // Dua FNV-1a 64 beda offset basis: cukup untuk nama cache lokal.
+    let mut out = String::new();
+    for seed in [0xcbf29ce484222325u64, 0x84222325cbf29ce4u64] {
+        let mut h = seed;
+        for &b in data {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        out.push_str(&format!("{h:016x}"));
+    }
+    out
+}
+
+fn segment_cache_path(cache_dir: &Path, cfg: VideoConfig, crf: u32, seg: &SegmentSpec) -> PathBuf {
+    let key = format!(
+        "vox{}|{}x{}@{}|crf{}|{}|{}|{}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.width, cfg.height, cfg.fps, crf, seg.start_frame, seg.frames, seg.cache_key
+    );
+    cache_dir.join(format!("seg-{}-{}.mp4", seg.id, fnv1a128(key.as_bytes())))
+}
+
+fn probe_frame_count(path: &Path) -> Option<u32> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-count_packets", "-select_streams", "v:0",
+               "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Render episode per segmen dengan cache antar-revisi, lalu join copy +
+/// mux audio. Segmen cache yang jumlah frame-nya terverifikasi ffprobe
+/// dipakai ulang; join gagal -> panic dengan pesan jelas (fallback:
+/// `render_video` monolitik lama tetap tersedia).
+pub fn render_video_segments(
+    cfg: VideoConfig,
+    assets: &Assets,
+    bg: Color,
+    comp: &Composition,
+    opts: &RenderOpts,
+    segments: &[SegmentSpec],
+    cache_dir: &Path,
+) -> (std::time::Duration, SegmentStats) {
+    let start = std::time::Instant::now();
+    std::fs::create_dir_all(cache_dir).expect("buat cache dir segmen");
+    let mut stats = SegmentStats::default();
+    let mut seg_paths: Vec<PathBuf> = Vec::with_capacity(segments.len());
+
+    for seg in segments {
+        stats.frames_total += seg.frames;
+        let path = segment_cache_path(cache_dir, cfg, opts.crf, seg);
+        let hit = path.exists()
+            && probe_frame_count(&path).map(|n| n == seg.frames).unwrap_or(false);
+        if hit {
+            stats.reused += 1;
+            seg_paths.push(path);
+            continue;
+        }
+        // Render segmen ini saja: frame paralel, encode closed-GOP
+        // (keyframe hanya frame pertama) agar join copy bersih.
+        let seg_cfg = VideoConfig { duration_in_frames: seg.frames, ..cfg };
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24"])
+            .args(["-s", &format!("{}x{}", cfg.width, cfg.height)])
+            .args(["-r", &cfg.fps.to_string(), "-i", "-"])
+            .args(["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                   "-crf", &opts.crf.to_string(), "-preset", "veryfast",
+                   "-g", &seg.frames.max(1).to_string(),
+                   "-keyint_min", &seg.frames.max(1).to_string(),
+                   "-sc_threshold", "0", "-flags", "+cgop"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = cmd.spawn().expect("jalankan ffmpeg segmen");
+        let mut stdin = child.stdin.take().unwrap();
+        stream_frames_offset(seg_cfg, seg.start_frame, assets, bg, comp, opts.threads, &mut stdin);
+        drop(stdin);
+        assert!(child.wait().expect("tunggu ffmpeg segmen").success(),
+                "ffmpeg segmen {} gagal", seg.id);
+        stats.rendered += 1;
+        stats.frames_rendered += seg.frames;
+        seg_paths.push(path);
+    }
+
+    // Join concat demuxer -c:v copy + audio concat seperti render_video.
+    let list_path = cache_dir.join("concat-list.txt");
+    let mut list = String::new();
+    for p in &seg_paths {
+        list.push_str(&format!("file '{}'\n", p.canonicalize().unwrap_or(p.clone()).display()));
+    }
+    std::fs::write(&list_path, list).expect("tulis concat list");
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list_path);
+    for a in &opts.audio_files {
+        cmd.arg("-i").arg(a);
+    }
+    if !opts.audio_files.is_empty() {
+        let inputs: String = (1..=opts.audio_files.len())
+            .map(|i| format!("[{i}:a]"))
+            .collect::<Vec<_>>()
+            .join("");
+        cmd.args([
+            "-filter_complex",
+            &format!("{inputs}concat=n={}:v=0:a=1,apad[aout]", opts.audio_files.len()),
+            "-map", "0:v", "-map", "[aout]",
+            "-t", &format!("{:.3}", stats.frames_total as f32 / cfg.fps as f32),
+        ]);
+    }
+    cmd.args(["-c:v", "copy"]);
+    if !opts.audio_files.is_empty() {
+        cmd.args(["-c:a", "aac"]);
+    }
+    cmd.arg(&opts.out).stderr(Stdio::inherit());
+    let status = cmd.status().expect("jalankan ffmpeg join");
+    assert!(status.success(), "ffmpeg join segmen gagal: {status}");
+    (start.elapsed(), stats)
+}
+
+fn stream_frames_offset(
+    cfg: VideoConfig,
+    offset: u32,
+    assets: &Assets,
+    bg: Color,
+    comp: &Composition,
+    threads: usize,
+    stdin: &mut impl Write,
+) {
+    let total = cfg.duration_in_frames;
+    let chunk = 30u32;
+    let mut frame = 0;
+    while frame < total {
+        let batch_end = (frame + chunk * threads.max(1) as u32).min(total);
+        let ranges: Vec<(u32, u32)> = (frame..batch_end)
+            .step_by(chunk as usize)
+            .map(|s| (s, (s + chunk).min(batch_end)))
+            .collect();
+        let buffers: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(s, e)| {
+                    scope.spawn(move || {
+                        let mut buf = Vec::new();
+                        for f in s..e {
+                            // FrameCtx memakai nomor frame episode asli agar
+                            // animasi/timing shot tidak bergeser.
+                            let ctx = FrameCtx { frame: offset + f, config: cfg };
+                            let mut canvas = Canvas::new(cfg.width, cfg.height, bg, assets.font.clone());
+                            canvas.fonts = assets.fonts.clone();
+                            comp(&ctx, assets, &mut canvas);
+                            for px in canvas.pixmap.data().chunks_exact(4) {
+                                buf.extend_from_slice(&px[0..3]);
+                            }
+                        }
+                        buf
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for buf in buffers {
+            stdin.write_all(&buf).expect("tulis frame segmen ke ffmpeg");
+        }
+        frame = batch_end;
+    }
+}
+
+/// Preview murah: render rentang frame pada skala `scale` (0,5 = 540×960
+/// dari 1080×1920) dengan encoder draft. Komposisi menerima cfg berskala,
+/// jadi layout/font mengikuti faktor skala seperti pola px vibe-edit.
+pub fn render_preview_range(
+    cfg: VideoConfig,
+    assets: &Assets,
+    bg: Color,
+    comp: &Composition,
+    start_frame: u32,
+    frames: u32,
+    scale: f32,
+    out: &Path,
+) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    let w = ((cfg.width as f32 * scale).round() as u32).max(2) & !1;
+    let h = ((cfg.height as f32 * scale).round() as u32).max(2) & !1;
+    let pcfg = VideoConfig { width: w, height: h, duration_in_frames: frames, ..cfg };
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24"])
+        .args(["-s", &format!("{w}x{h}")])
+        .args(["-r", &cfg.fps.to_string(), "-i", "-"])
+        .args(["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+               "-crf", "26", "-preset", "ultrafast"])
+        .arg(out)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = cmd.spawn().expect("jalankan ffmpeg preview");
+    let mut stdin = child.stdin.take().unwrap();
+    stream_frames_offset(pcfg, start_frame, assets, bg, comp, 4, &mut stdin);
+    drop(stdin);
+    assert!(child.wait().expect("tunggu ffmpeg preview").success());
+    start.elapsed()
+}
+
+/// Benchmark biaya frame sampel sebelum render penuh (pelajaran Rumah
+/// Kentang diformalkan): ms/frame rata-rata frame sampel yang diberikan.
+pub fn bench_frame_cost(
+    cfg: VideoConfig,
+    assets: &Assets,
+    bg: Color,
+    comp: &Composition,
+    sample_frames: &[u32],
+) -> f32 {
+    if sample_frames.is_empty() {
+        return 0.0;
+    }
+    // Pemanasan satu frame.
+    std::hint::black_box(render_frame_rgb(cfg, sample_frames[0], assets, bg, comp));
+    let start = std::time::Instant::now();
+    for &f in sample_frames {
+        std::hint::black_box(render_frame_rgb(cfg, f, assets, bg, comp));
+    }
+    start.elapsed().as_secs_f32() * 1000.0 / sample_frames.len() as f32
+}
+
+/// Contact sheet audit: still frame-frame terpilih (tengah shot + transisi)
+/// dalam satu grid PNG untuk gerbang QA visual sekali lihat.
+pub fn render_contact_sheet(
+    cfg: VideoConfig,
+    assets: &Assets,
+    bg: Color,
+    comp: &Composition,
+    frames: &[u32],
+    cols: u32,
+    thumb_w: u32,
+    out: &Path,
+) {
+    let cols = cols.max(1);
+    let thumb_h = (thumb_w as f32 * cfg.height as f32 / cfg.width as f32).round() as u32;
+    let rows = (frames.len() as u32).div_ceil(cols).max(1);
+    let mut sheet = Pixmap::new(cols * thumb_w, rows * thumb_h).expect("pixmap contact sheet");
+    sheet.fill(rgb(24, 24, 28));
+    let tcfg = VideoConfig { width: thumb_w, height: thumb_h, ..cfg };
+    for (i, &f) in frames.iter().enumerate() {
+        let ctx = FrameCtx { frame: f, config: tcfg };
+        let mut canvas = Canvas::new(thumb_w, thumb_h, bg, assets.font.clone());
+        canvas.fonts = assets.fonts.clone();
+        comp(&ctx, assets, &mut canvas);
+        let x = (i as u32 % cols) * thumb_w;
+        let y = (i as u32 / cols) * thumb_h;
+        sheet.draw_pixmap(
+            x as i32, y as i32, canvas.pixmap.as_ref(),
+            &PixmapPaint::default(), Transform::identity(), None,
+        );
+    }
+    sheet.save_png(out).expect("simpan contact sheet");
+}
