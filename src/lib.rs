@@ -28,6 +28,15 @@ use tiny_skia::{
 /// (Path, Transform, Paint) tanpa menambah dependensi sendiri.
 pub use tiny_skia;
 
+/// Renderer 3D software (rasterizer segitiga CPU, z-buffer, flat Lambert).
+/// Sengaja tidak di-glob-re-export ke root agar namespace 2D tidak ambigu
+/// (`Camera` 2D vs `Camera3D`): pakai `use vox_engine::scene3d::*;`.
+pub mod scene3d;
+
+/// Preset karakter bloky generik (palet/rambut/topi/aksesori/wajah)
+/// untuk scene3d: `use vox_engine::cast::*;`.
+pub mod cast;
+
 #[derive(Clone, Copy, Debug)]
 pub struct VideoConfig {
     pub width: u32,

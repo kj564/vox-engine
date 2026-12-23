@@ -10,6 +10,8 @@ proves it and the smallest snippet that uses it.
 | `demo_v035` | v0.3.5: world-space shadow/glow/blur under camera zoom, gaussian/Kovesi blur + frosted panel, SRT caption import, pattern tile from file, word-timing JSON caption |
 | `demo_v030` | v0.3.0: pattern fill, shadow/lighting, blur/glow, mesh warp, particles, camera, text outline/fonts, karaoke captions, transitions, audio-reactive, export presets |
 | `demo_kepiting` | v0.2.0 canvas API: free paths, gradients, rotated ellipses, clip, semantic groups, arc text, Series/Loop, GIF + alpha video |
+| `in_this_town` | v0.4 3D: blocky town story (procedural buildings/windows/lamps/cars, generic blocky character walking), cinematic push-in/tracking/orbit/pull-back, golden-hour fog + outline, word-by-word center captions, synthesized arpeggio; 1080×1920 ssaa2 |
+| `bench_3d` | 3D raster speed: town scene ~490 objects at 540×960 / 1080×1920, ssaa 1 vs 2 |
 | `bench_canvas` | Raster speed of the primitive fast paths (300 frames 1280×720) |
 | `bench_blur` | Blur quality (PSNR vs true gaussian) vs cost, v0.3.5 vs box3 v0.3.0 |
 | `audio_check` | `audio_waveform` / `audio_spectrum` on a synthesized tone |
@@ -108,4 +110,19 @@ Export presets, GIF, alpha video:
 let cfg = ExportPreset::Shorts.config(30, 900);
 render_gif(cfg, &assets, bg, &comp, Path::new("out.gif"));
 render_alpha_video(cfg, &assets, rgba(0, 0, 0, 0), &comp, Path::new("out.webm"));
+```
+
+3D scene (`scene3d`, composited into the 2D Canvas):
+
+```rust
+use vox_engine::scene3d::*;
+let cube = Mesh3D::cube_solid(1.6, rgb(235, 90, 60));
+let comp = move |ctx: &FrameCtx, _a: &Assets, c: &mut Canvas| {
+    let t = ctx.time();
+    let mut scene = Scene3D::new(Camera3D::orbit(Vec3::ZERO, 6.0, t * 40.0, 18.0));
+    scene.ssaa = 2; // opt-in supersampling
+    c.draw_scene3d(&scene, (90.0, 460.0, 900.0, 900.0), &[
+        Object3D::new(&cube, Transform3D::identity().rotated(0.0, t * 60.0, 0.0)),
+    ]);
+};
 ```

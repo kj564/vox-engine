@@ -91,7 +91,7 @@ features are done, the rest is mapped, not claimed.
 | GIF | ✅ | `render_gif()` one-pass palettegen; crab demo GIF |
 | Codecs H264/H265/VP8/VP9/ProRes | ✅ | Anything ffmpeg encodes; demo is H264 crf 18 |
 | Transparent video (alpha) | ✅ | `render_alpha_video()` VP9 yuva WebM / ProRes 4444 MOV; corner alpha 0 verified |
-| 3D (@remotion/three) | ➖ | Our style is flat-vector 2D |
+| 3D (@remotion/three) | 🟡 | `scene3d` software rasterizer (v0.4): perspective camera orbit/look-at, z-buffer 1/w, near/far clipping, flat Lambert + emissive, per-vertex fog, depth-silhouette outline, SSAA opt-in; cube/cuboid/plane/quad/cylinder meshes, composited into Canvas (transform/clip/alpha honored). No textures/UV, shadows, or model loader yet — see `examples/in_this_town.rs` + `bench_3d` |
 | Lottie | ➖ | Our assets are layered SVG/PNG |
 | Skia (@remotion/skia) | ✅ | tiny-skia is the same rasterizer family |
 | Tailwind/CSS styling | ➖ | No DOM; styling lives in drawing code |
