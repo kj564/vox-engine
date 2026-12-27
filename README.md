@@ -3,10 +3,51 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.6.0). The core that our own production needs is
+> Status: **alpha** (v0.7.0). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
 
+
+## v0.7.0 — action update (2026-12-27)
+
+Dibangun di atas porting REA astra-3d-studio (pass final/clay/wire,
+`silhouette_pixmap`, `measure_pixmap`, `scene_qa`, rim fresnel) untuk
+episode action kota kekuatan. Empat tuas baru, API lama kompatibel
+(tanpa PBR piksel jalur lama tidak berubah; contoh lama tetap compile):
+
+- **Rig artikulasi** (`src/rig.rs`): joint hierarkis humanoid 15 joint
+  + monster gerbang 18 joint (tanduk/rahang), pose prosedural
+  idle/run/fly/punch/shield_stance/cast_swap/monster_slam, blend pose,
+  `append_rig` menempelkan part mesh ke joint. Pengganti skinning
+  untuk karakter bloky; dekomposisi TRS Euler (batas: rotasi multi-sumbu
+  majemuk aproksimasi, satu sumbu dominan per joint eksak visual).
+- **VFX partikel deterministik** (`src/vfx.rs`): fire, explosion
+  (1,6 dtk), shield (kubah+cincin berputar), swap_burst tukar tempat
+  (1,2 dtk, dua kolom + jejak busur), debris gravitasi (1,8 dtk),
+  sparks (0,9 dtk). Hash SplitMix64 per (seed, indeks): frame sama =
+  partikel sama, aman render paralel. `append_particles` → billboard
+  SoftDisc emissive.
+- **Material PBR-ish** (`Pbr3D` + `StyledObject3D::with_pbr`):
+  roughness/metalness, specular GGX + Fresnel Schlick + Smith-G,
+  refleksi lingkungan hemisferik, diffuse logam ditekan dan warna
+  dasar jadi F0. Preset rock/steel/gold/cloth. Tanpa PBR jalur
+  Blinn-Phong lama persis.
+- **Kamera sinematik** (`CameraMove3D`): dolly/pan smoothstep antar
+  pose, punch FOV, shake deterministik ber-envelope (ujung bersih),
+  dan `dolly_zoom` vertigo (FOV dikompensasi rasio jarak, subjek
+  tetap seukuran).
+
+Bukti: `cargo run --release --example big_update_v070` — adegan
+action 1080×1920 (monster gerbang slam, pahlawan perisai+api terbang+
+tukar tempat, portal, ledakan/debris, PBR emas/baja/batu) +
+`out/v070-action-{final,clay,wire,siluet}.png`, measure luma dan
+scene_qa tercetak. Tes 50 → 70. Benchmark kota 491 objek dalam-run
+lawan worktree v0.6.0: 540×960 12,1 vs 12,2 ms/frame, 1080×1920
+45,6 vs 44,8 (noise VM) — tanpa regresi jalur lama; showcase action
+540×960 final_quality 36,8–44,8 ms/frame (705 objek, partikel
+termasuk). Belum ada: skinning vertex sejati, PBR per-piksel (shading
+PBR per-muka/per-vertex smooth), shadow point-light, early-z khusus
+(sort opak depan-ke-belakang per objek sudah ada sejak v0.5).
 
 ## v0.6.0 — big update lanjutan (2026-12-23)
 

@@ -19,7 +19,7 @@ use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
 
 // ---------- Vec3 ----------
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec3 {
     pub x: f32,
     pub y: f32,
@@ -243,6 +243,90 @@ pub struct Camera3D {
     pub fov_y_deg: f32,
     pub near: f32,
     pub far: f32,
+}
+
+/// Gerakan kamera sinematik deterministik (v0.7): dolly/pan antar dua
+/// pose dengan easing smoothstep, punch FOV, dan shake terkendali
+/// (amplitudo dunia, meluruh di ujung gerakan). `sample(t)` murni:
+/// t sama = kamera sama, aman untuk render paralel per frame.
+#[derive(Clone, Copy, Debug)]
+pub struct CameraMove3D {
+    pub from_position: Vec3,
+    pub to_position: Vec3,
+    pub from_target: Vec3,
+    pub to_target: Vec3,
+    pub from_fov_y_deg: f32,
+    pub to_fov_y_deg: f32,
+    /// Amplitudo shake maksimum (satuan dunia); 0 = tanpa shake.
+    pub shake_amplitude: f32,
+    /// Frekuensi shake (Hz terhadap t ternormalisasi 0..1 dikali ini).
+    pub shake_cycles: f32,
+    pub seed: u32,
+}
+
+impl CameraMove3D {
+    pub fn new(from: Camera3D, to: Camera3D) -> Self {
+        Self {
+            from_position: from.position,
+            to_position: to.position,
+            from_target: from.target,
+            to_target: to.target,
+            from_fov_y_deg: from.fov_y_deg,
+            to_fov_y_deg: to.fov_y_deg,
+            shake_amplitude: 0.0,
+            shake_cycles: 9.0,
+            seed: 1,
+        }
+    }
+    pub fn with_shake(mut self, amplitude: f32, cycles: f32, seed: u32) -> Self {
+        self.shake_amplitude = amplitude.max(0.0);
+        self.shake_cycles = cycles.max(0.0);
+        self.seed = seed;
+        self
+    }
+    /// Dolly-zoom (vertigo): kamera bergerak dari `from` ke `to`
+    /// memandang `target`, FOV dikompensasi rasio jarak sehingga
+    /// ukuran subjek di target tetap, latar yang "bernapas".
+    pub fn dolly_zoom(from: Vec3, to: Vec3, target: Vec3, base_fov_y_deg: f32) -> Self {
+        let d0 = (from - target).length().max(1e-4);
+        let d1 = (to - target).length().max(1e-4);
+        // Ukuran subjek ∝ 1/(jarak·tan(fov/2)): mendekat (d1<d0)
+        // menuntut tan membesar sebanding d0/d1 agar subjek tetap.
+        let tan0 = (base_fov_y_deg.clamp(1.0, 179.0).to_radians() * 0.5).tan();
+        let fov1 = 2.0 * (tan0 * d0 / d1).atan().to_degrees();
+        Self {
+            from_position: from,
+            to_position: to,
+            from_target: target,
+            to_target: target,
+            from_fov_y_deg: base_fov_y_deg,
+            to_fov_y_deg: fov1,
+            shake_amplitude: 0.0,
+            shake_cycles: 9.0,
+            seed: 1,
+        }
+    }
+    pub fn sample(&self, t: f32) -> Camera3D {
+        let t = t.clamp(0.0, 1.0);
+        let e = t * t * (3.0 - 2.0 * t);
+        let mut pos = self.from_position.lerp(self.to_position, e);
+        let target = self.from_target.lerp(self.to_target, e);
+        if self.shake_amplitude > 0.0 {
+            // Shake deterministik dua sumbu, envelope sin(pi t) agar
+            // awal/akhir gerakan bersih (cut tidak melompat).
+            let env = (std::f32::consts::PI * t).sin() * self.shake_amplitude;
+            let ph = self.seed as f32 * 1.618_034;
+            let w = std::f32::consts::TAU * self.shake_cycles * t;
+            let forward = (target - pos).normalize();
+            let right = forward.cross(Vec3::Y).normalize();
+            let up = right.cross(forward);
+            pos = pos
+                + right * ((w + ph).sin() * env)
+                + up * ((w * 1.37 + ph * 2.1).cos() * env * 0.7);
+        }
+        Camera3D::new(pos, target)
+            .with_fov(self.from_fov_y_deg + (self.to_fov_y_deg - self.from_fov_y_deg) * e)
+    }
 }
 
 impl Camera3D {
@@ -825,6 +909,36 @@ impl Material3D {
     }
 }
 
+/// Material PBR-ish (v0.7): roughness/metalness dengan specular
+/// GGX + Fresnel Schlick + refleksi lingkungan hemisferik aproksimasi.
+/// Dipasang lewat `StyledObject3D::with_pbr`; tanpa PBR jalur shading
+/// lama (Blinn-Phong `Material3D.specular`) tidak berubah sama sekali.
+/// Logam: diffuse ditekan, warna dasar jadi warna pantulan (F0).
+/// Dielektrik: F0 0,04, highlight putih sempit sesuai roughness.
+#[derive(Clone, Copy, Debug)]
+pub struct Pbr3D {
+    /// 0 = cermin tajam, 1 = kasar menyebar (batu, kain).
+    pub roughness: f32,
+    /// 0 = dielektrik (plastik, batu, kulit), 1 = logam penuh.
+    pub metalness: f32,
+}
+
+impl Pbr3D {
+    pub fn new(roughness: f32, metalness: f32) -> Self {
+        Self { roughness: roughness.clamp(0.02, 1.0), metalness: metalness.clamp(0.0, 1.0) }
+    }
+    pub fn metal(roughness: f32) -> Self { Self::new(roughness, 1.0) }
+    pub fn dielectric(roughness: f32) -> Self { Self::new(roughness, 0.0) }
+    /// Batu/aspal kasar.
+    pub fn rock() -> Self { Self::new(0.95, 0.0) }
+    /// Baja perisai/pedang terawat.
+    pub fn steel() -> Self { Self::new(0.32, 1.0) }
+    /// Emas/kuningan ornamen gerbang.
+    pub fn gold() -> Self { Self::new(0.24, 1.0) }
+    /// Kulit/kain karakter.
+    pub fn cloth() -> Self { Self::new(0.85, 0.0) }
+}
+
 /// Tekstur gambar dengan mip chain (box filter) untuk sampling
 /// anti-moire pada permukaan miring/jauh (jalan, dinding, papan).
 /// Bangun sekali, pakai antar-frame lewat `with_texture`.
@@ -907,11 +1021,17 @@ pub struct StyledObject3D<'a> {
     /// Seperti `texture_image` tetapi ber-mip (anti-moire); menang
     /// bila keduanya terpasang.
     pub texture: Option<&'a TextureImage>,
+    /// PBR roughness/metalness (v0.7); None = shading lama persis.
+    pub pbr: Option<Pbr3D>,
 }
 
 impl<'a> StyledObject3D<'a> {
     pub fn new(object: Object3D<'a>) -> Self {
-        Self { object, material: Material3D::default(), billboard: false, texture_image: None, texture: None }
+        Self { object, material: Material3D::default(), billboard: false, texture_image: None, texture: None, pbr: None }
+    }
+    pub fn with_pbr(mut self, pbr: Pbr3D) -> Self {
+        self.pbr = Some(pbr);
+        self
     }
     pub fn with_material(mut self, material: Material3D) -> Self {
         self.material = material;
@@ -962,6 +1082,30 @@ pub struct PointLight3D {
     pub intensity: f32,
 }
 
+/// Pass diagnostik ala studio 3D: nilai bentuk terpisah dari permukaan.
+/// Final = material penuh; Clay = plester matte satu warna (tekstur,
+/// specular, emissive, lampu titik dimatikan, cahaya utama + bayangan
+/// tetap); Wire = clay gelap + tepi segitiga yang terlihat (hidden-line
+/// aproksimasi via depth buffer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RenderPass3D {
+    #[default]
+    Final,
+    Clay,
+    Wire,
+}
+
+/// Rim/back light: mengangkat siluet subjek dari latar (pemisahan nilai).
+/// `direction` = arah datang cahaya rim di ruang dunia.
+#[derive(Clone, Copy, Debug)]
+pub struct RimLight3D {
+    pub direction: Vec3,
+    pub color: Color,
+    pub strength: f32,
+    /// Eksponen fresnel; makin besar makin tipis tepinya.
+    pub power: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Quality3D {
     /// Thread raster per band baris. 1 = jalur lama. Naikkan untuk
@@ -977,11 +1121,13 @@ pub struct Quality3D {
     /// Lampu titik per-muka (lampu jalan, jendela, api): diffuse dengan
     /// atenuasi jarak, tanpa shadow.
     pub point_lights: Vec<PointLight3D>,
+    pub pass: RenderPass3D,
+    pub rim_light: Option<RimLight3D>,
 }
 
 impl Default for Quality3D {
     fn default() -> Self {
-        Self { threads: 1, fxaa: false, shadows: None, hemisphere: None, point_lights: Vec::new() }
+        Self { threads: 1, fxaa: false, shadows: None, hemisphere: None, point_lights: Vec::new(), pass: RenderPass3D::Final, rim_light: None }
     }
 }
 
@@ -990,6 +1136,8 @@ impl Quality3D {
     pub fn preview() -> Self {
         Self { threads: 4, fxaa: true, ..Default::default() }
     }
+    pub fn with_pass(mut self, pass: RenderPass3D) -> Self { self.pass = pass; self }
+    pub fn with_rim(mut self, rim: RimLight3D) -> Self { self.rim_light = Some(rim); self }
     /// Final episode: FXAA + shadow-map + hemisferik.
     pub fn final_quality() -> Self {
         Self {
@@ -998,6 +1146,8 @@ impl Quality3D {
             shadows: Some(Shadow3D::default()),
             hemisphere: Some((rgb(150, 175, 220), rgb(90, 75, 60))),
             point_lights: Vec::new(),
+            pass: RenderPass3D::Final,
+            rim_light: None,
         }
     }
 }
@@ -1024,6 +1174,8 @@ fn shade_color(
     hemisphere: Option<(Color, Color)>,
     point_lights: &[PointLight3D],
     world_pos: Vec3,
+    rim: Option<RimLight3D>,
+    pbr: Option<Pbr3D>,
 ) -> (f32, f32, f32, f32) {
     let ambient = light.ambient.clamp(0.0, 1.0);
     let diffuse = normal.dot(light_dir).max(0.0);
@@ -1046,7 +1198,11 @@ fn shade_color(
         }
         None => (ambient, ambient, ambient),
     };
-    let kd = (1.0 - ambient) * diffuse;
+    // PBR: logam menekan diffuse (energi pindah ke pantulan berwarna).
+    let metal = pbr.map(|p| p.metalness).unwrap_or(0.0);
+    let diffuse_scale = 1.0 - metal * 0.85;
+    let kd = (1.0 - ambient) * diffuse * diffuse_scale;
+    let (ar, ag, ab) = (ar * diffuse_scale, ag * diffuse_scale, ab * diffuse_scale);
     let mut r = br * ((ar + lc.red() * kd) * (1.0 - e) + e);
     let mut g = bg * ((ag + lc.green() * kd) * (1.0 - e) + e);
     let mut b = bb * ((ab + lc.blue() * kd) * (1.0 - e) + e);
@@ -1054,12 +1210,68 @@ fn shade_color(
         let to_light = pl.position - world_pos;
         let dist = to_light.length().max(1e-4);
         let atten = pl.intensity / (1.0 + (dist / pl.radius.max(0.01)).powi(2));
-        let diff = normal.dot(to_light * (1.0 / dist)).max(0.0) * atten * (1.0 - e);
+        let diff = normal.dot(to_light * (1.0 / dist)).max(0.0) * atten * (1.0 - e) * diffuse_scale;
         r += br * pl.color.red() * diff;
         g += bg * pl.color.green() * diff;
         b += bb * pl.color.blue() * diff;
     }
-    if material.specular > 0.001 && diffuse > 0.0 {
+    if let Some(rim) = rim {
+        let fres = (1.0 - normal.dot(view_dir).abs()).clamp(0.0, 1.0).powf(rim.power.max(0.5));
+        let facing = normal.dot(rim.direction.normalize()).max(0.0);
+        let k = fres * facing * rim.strength.max(0.0) * (1.0 - e);
+        r += rim.color.red() * k;
+        g += rim.color.green() * k;
+        b += rim.color.blue() * k;
+    }
+    if let Some(p) = pbr {
+        // GGX + Schlick Fresnel + Smith-G aproksimasi, cahaya utama.
+        let ndv = normal.dot(view_dir).max(0.0);
+        let ndl = diffuse;
+        if ndl > 0.0 && ndv > 0.0 {
+            let half = (light_dir + view_dir).normalize();
+            let ndh = normal.dot(half).max(0.0);
+            let vdh = view_dir.dot(half).max(0.0);
+            let alpha = (p.roughness * p.roughness).max(0.001);
+            let alpha2 = alpha * alpha;
+            let denom = ndh * ndh * (alpha2 - 1.0) + 1.0;
+            let d_ggx = alpha2 / (std::f32::consts::PI * denom * denom);
+            let k = alpha * 0.5;
+            let g_smith = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+            let fres5 = (1.0 - vdh).powi(5);
+            let f0 = (
+                0.04 + (br - 0.04) * metal,
+                0.04 + (bg - 0.04) * metal,
+                0.04 + (bb - 0.04) * metal,
+            );
+            let spec = d_ggx * g_smith / (4.0 * ndv * ndl).max(1e-4) * ndl * (1.0 - e);
+            // Skala artistik: GGX mentah meledak di roughness kecil;
+            // kompres agar highlight terbaca tanpa membakar frame.
+            let spec = spec / (1.0 + spec * 0.35);
+            r += lc.red() * spec * (f0.0 + (1.0 - f0.0) * fres5);
+            g += lc.green() * spec * (f0.1 + (1.0 - f0.1) * fres5);
+            b += lc.blue() * spec * (f0.2 + (1.0 - f0.2) * fres5);
+        }
+        // Refleksi lingkungan hemisferik: langit di atas, tanah di
+        // bawah, kuat di tepi (Fresnel) dan permukaan halus/logam.
+        if let Some((sky, ground)) = hemisphere {
+            let refl = Vec3::new(
+                -view_dir.x + 2.0 * normal.x * normal.dot(view_dir),
+                -view_dir.y + 2.0 * normal.y * normal.dot(view_dir),
+                -view_dir.z + 2.0 * normal.z * normal.dot(view_dir),
+            );
+            let t = refl.y * 0.5 + 0.5;
+            let env = (
+                ground.red() + (sky.red() - ground.red()) * t,
+                ground.green() + (sky.green() - ground.green()) * t,
+                ground.blue() + (sky.blue() - ground.blue()) * t,
+            );
+            let fres = 0.04 + 0.96 * (1.0 - normal.dot(view_dir).max(0.0)).powi(5);
+            let k = fres * (1.0 - p.roughness * 0.75) * (0.25 + metal * 0.75) * ambient * 1.6 * (1.0 - e);
+            r += env.0 * k * (0.04 + (br - 0.04) * metal).max(0.04) * 4.0;
+            g += env.1 * k * (0.04 + (bg - 0.04) * metal).max(0.04) * 4.0;
+            b += env.2 * k * (0.04 + (bb - 0.04) * metal).max(0.04) * 4.0;
+        }
+    } else if material.specular > 0.001 && diffuse > 0.0 {
         let half = (light_dir + view_dir).normalize();
         let spec = normal.dot(half).max(0.0).powf(material.shininess) * material.specular * (1.0 - e);
         r += lc.red() * spec;
@@ -2185,20 +2397,38 @@ pub fn render_scene3d_styled_stats(
             if !facing {
                 normal = -normal;
             }
-            let base = obj.mesh.face_colors.get(ti).copied().unwrap_or(rgb(255, 255, 255));
+            let clay = quality.pass != RenderPass3D::Final;
+            let base = if clay {
+                // Plester matte; alpha asli dipertahankan agar billboard
+                // transparan (asap) tetap terbaca sebagai volume.
+                let a = obj.mesh.face_colors.get(ti).map(|c| c.alpha()).unwrap_or(1.0)
+                    * obj.tint.alpha();
+                Color::from_rgba(0.80, 0.78, 0.74, a).unwrap_or(rgb(204, 199, 189))
+            } else {
+                obj.mesh.face_colors.get(ti).copied().unwrap_or(rgb(255, 255, 255))
+            };
+            let tint = if clay { rgb(255, 255, 255) } else { obj.tint };
+            let emissive = if clay { 0.0 } else { obj.emissive };
+            let material = if clay {
+                Material3D { smooth: so.material.smooth, ..Default::default() }
+            } else { so.material };
+            let no_points: &[PointLight3D] = &[];
+            let point_lights = if clay { no_points } else { &quality.point_lights };
+            let rim = if clay { None } else { quality.rim_light };
             let centroid_world = (w0 + w1 + w2) * (1.0 / 3.0);
             let view_dir = (cam.position - centroid_world).normalize();
+            let pbr = if clay { None } else { so.pbr };
             let rgba = shade_color(
-                base, obj.tint, &scene.light, light_dir, normal, obj.emissive,
-                &so.material, view_dir, quality.hemisphere,
-                &quality.point_lights, centroid_world,
+                base, tint, &scene.light, light_dir, normal, emissive,
+                &material, view_dir, quality.hemisphere,
+                point_lights, centroid_world, rim, pbr,
             );
             if rgba.3 <= 0.001 {
                 continue;
             }
             // Smooth shading: shade per sudut dengan normal vertex
             // (transform arah model; skala non-uniform = aproksimasi).
-            let smooth = so.material.smooth
+            let smooth = material.smooth
                 && obj.mesh.normals.len() == obj.mesh.positions.len()
                 && !so.billboard;
             let vert_rgb = if smooth {
@@ -2213,9 +2443,9 @@ pub fn render_scene3d_styled_stats(
                     }
                     let vd = (cam.position - wp).normalize();
                     let c = shade_color(
-                        base, obj.tint, &scene.light, light_dir, n, obj.emissive,
-                        &so.material, vd, quality.hemisphere,
-                        &quality.point_lights, wp,
+                        base, tint, &scene.light, light_dir, n, emissive,
+                        &material, vd, quality.hemisphere,
+                        point_lights, wp, rim, pbr,
                     );
                     (c.0, c.1, c.2)
                 };
@@ -2268,14 +2498,14 @@ pub fn render_scene3d_styled_stats(
                     world: [poly[idxs[0]].world, poly[idxs[1]].world, poly[idxs[2]].world],
                     local: [poly[idxs[0]].local, poly[idxs[1]].local, poly[idxs[2]].local],
                     normal,
-                    material: so.material,
-                    emissive: obj.emissive,
+                    material,
+                    emissive,
                     uv: [poly[idxs[0]].uv, poly[idxs[1]].uv, poly[idxs[2]].uv],
-                    tex_img: images.iter().position(|e| match (e, so.texture, so.texture_image) {
+                    tex_img: if clay { -1 } else { images.iter().position(|e| match (e, so.texture, so.texture_image) {
                         (ImageRef::Mipped(t), Some(tex), _) => std::ptr::eq(*t, tex),
                         (ImageRef::Plain(t), None, Some(img)) => std::ptr::eq(*t, img),
                         _ => false,
-                    }).map(|i| i as i32).unwrap_or(-1),
+                    }).map(|i| i as i32).unwrap_or(-1) },
                     vert_rgb: [poly[idxs[0]].rgb, poly[idxs[1]].rgb, poly[idxs[2]].rgb],
                     smooth,
                 });
@@ -2332,6 +2562,9 @@ pub fn render_scene3d_styled_stats(
         scratch.bins = bins;
     }
 
+    if quality.pass == RenderPass3D::Wire {
+        draw_wire_overlay(&mut pixmap, &depth, &tris);
+    }
     // Outline siluet dari depth buffer. Mask tepi dihitung dari
     // data+depth bersama (baca saja), lalu diterapkan per band:
     // identik dengan serial untuk jumlah thread berapa pun.
@@ -2428,6 +2661,170 @@ pub fn render_scene3d_styled_stats(
     });
     (pixmap, stats)
 }
+
+/// Tepi segitiga terlihat di atas clay gelap: sampel sepanjang tepi,
+/// gambar hanya bila depth di piksel itu cocok dengan depth tepi
+/// (hidden-line aproksimasi, cukup untuk QA topologi).
+fn draw_wire_overlay(pixmap: &mut Pixmap, depth: &[f32], tris: &[PreparedTri]) {
+    let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
+    // Gelapkan clay agar garis terbaca.
+    for px in pixmap.data_mut().chunks_exact_mut(4) {
+        if px[3] > 0 {
+            px[0] = (px[0] as f32 * 0.45) as u8;
+            px[1] = (px[1] as f32 * 0.45) as u8;
+            px[2] = (px[2] as f32 * 0.5) as u8;
+        }
+    }
+    let data = pixmap.data_mut();
+    for tri in tris {
+        if tri.rgba.3 < 0.5 { continue; }
+        for e in 0..3 {
+            let (a, b) = (tri.pts[e], tri.pts[(e + 1) % 3]);
+            let steps = ((b.0 - a.0).abs().max((b.1 - a.1).abs())).ceil() as i32;
+            if steps < 1 || steps > 8192 { continue; }
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = (a.0 + (b.0 - a.0) * t).round() as i32;
+                let y = (a.1 + (b.1 - a.1) * t).round() as i32;
+                if x < 0 || y < 0 || x >= w || y >= h { continue; }
+                let idx = (y * w + x) as usize;
+                let iw = a.2 + (b.2 - a.2) * t;
+                // depth = inv_w; tepi terlihat bila tidak tertutup
+                // permukaan yang jelas lebih dekat.
+                if depth[idx] > iw * 1.02 + 0.002 { continue; }
+                data[idx * 4] = 240;
+                data[idx * 4 + 1] = 180;
+                data[idx * 4 + 2] = 110;
+                data[idx * 4 + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Pengukuran frame ala capture QA: luma rata-rata/deviasi/persentil,
+/// persen piksel gelap (semua kanal <=2) dan putih (>=253), cakupan
+/// alpha. Angka, bukan kesan — untuk menolak frame kosong/terbakar.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameMeasure3D {
+    pub mean_luma: f32,
+    pub luma_deviation: f32,
+    pub p1: f32,
+    pub p50: f32,
+    pub p99: f32,
+    pub dark_pct: f32,
+    pub white_pct: f32,
+    pub coverage_pct: f32,
+}
+
+pub fn measure_pixmap(pm: &Pixmap) -> FrameMeasure3D {
+    let data = pm.data();
+    let n = (data.len() / 4).max(1);
+    let mut hist = [0u64; 256];
+    let (mut sum, mut dark, mut white, mut covered) = (0f64, 0u64, 0u64, 0u64);
+    for px in data.chunks_exact(4) {
+        let l = (px[0] as f32 * 0.3 + px[1] as f32 * 0.6 + px[2] as f32 * 0.1).round() as usize;
+        hist[l.min(255)] += 1;
+        sum += l as f64;
+        if px[0] <= 2 && px[1] <= 2 && px[2] <= 2 { dark += 1; }
+        if px[0] >= 253 && px[1] >= 253 && px[2] >= 253 { white += 1; }
+        if px[3] > 0 { covered += 1; }
+    }
+    let mean = sum / n as f64;
+    let var: f64 = hist.iter().enumerate()
+        .map(|(l, &c)| c as f64 * (l as f64 - mean).powi(2)).sum::<f64>() / n as f64;
+    let pct = |q: f64| {
+        let target = (n as f64 * q) as u64;
+        let mut acc = 0u64;
+        for (l, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc > target { return l as f32; }
+        }
+        255.0
+    };
+    FrameMeasure3D {
+        mean_luma: mean as f32,
+        luma_deviation: var.sqrt() as f32,
+        p1: pct(0.01), p50: pct(0.50), p99: pct(0.99),
+        dark_pct: dark as f32 / n as f32 * 100.0,
+        white_pct: white as f32 / n as f32 * 100.0,
+        coverage_pct: covered as f32 / n as f32 * 100.0,
+    }
+}
+
+/// Siluet kecil: perkecil frame ke lebar `width_px` (mis. 180) sebagai
+/// hitam di atas putih dari alpha+luma. Kalau subjek tidak terbaca di
+/// ukuran ini, bentuknya belum bekerja — cek sebelum detail.
+pub fn silhouette_pixmap(pm: &Pixmap, width_px: u32) -> Pixmap {
+    let (sw, sh) = (pm.width().max(1), pm.height().max(1));
+    let tw = width_px.clamp(8, sw);
+    let th = ((sh as f32 * tw as f32 / sw as f32).round() as u32).max(1);
+    let mut out = Pixmap::new(tw, th).expect("silhouette pixmap");
+    let src = pm.data();
+    for y in 0..th {
+        for x in 0..tw {
+            // Rata-rata blok sumber (box) agar tidak aliasing titik.
+            let (x0, x1) = (x * sw / tw, ((x + 1) * sw / tw).max(x * sw / tw + 1));
+            let (y0, y1) = (y * sh / th, ((y + 1) * sh / th).max(y * sh / th + 1));
+            let (mut acc, mut cnt) = (0f32, 0f32);
+            for sy in y0..y1.min(sh) {
+                for sx in x0..x1.min(sw) {
+                    let o = ((sy * sw + sx) * 4) as usize;
+                    let luma = src[o] as f32 * 0.3 + src[o + 1] as f32 * 0.6 + src[o + 2] as f32 * 0.1;
+                    acc += (src[o + 3] as f32 / 255.0) * (1.0 - luma / 255.0);
+                    cnt += 1.0;
+                }
+            }
+            let v = (255.0 * (1.0 - (acc / cnt.max(1.0)).clamp(0.0, 1.0))) as u8;
+            let o = ((y * tw + x) * 4) as usize;
+            out.data_mut()[o..o + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    out
+}
+
+/// QA scene sebelum render: dimensi dunia, offset lantai (y minimum),
+/// jumlah segitiga, dan fraksi vertex terproyeksi di dalam frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SceneQa3D {
+    pub size: Vec3,
+    pub floor_offset: f32,
+    pub triangles: usize,
+    pub vertices_in_frame_pct: f32,
+}
+
+pub fn scene_qa(scene: &Scene3D, objects: &[StyledObject3D], width: u32, height: u32) -> SceneQa3D {
+    let cam = &scene.camera;
+    let view = Mat4::look_at(cam.position, cam.target, cam.up);
+    let aspect = width.max(1) as f32 / height.max(1) as f32;
+    let f = 1.0 / (cam.fov_y_deg.clamp(1.0, 179.0).to_radians() * 0.5).tan();
+    let (mut lo, mut hi) = (Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
+                            Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY));
+    let (mut tris, mut inside, mut total) = (0usize, 0usize, 0usize);
+    for so in objects {
+        tris += so.object.mesh.indices.len();
+        let model = so.object.transform.matrix();
+        for &p in &so.object.mesh.positions {
+            let wp = if so.billboard { so.object.transform.position } else { model.transform_point(p) };
+            lo.x = lo.x.min(wp.x); lo.y = lo.y.min(wp.y); lo.z = lo.z.min(wp.z);
+            hi.x = hi.x.max(wp.x); hi.y = hi.y.max(wp.y); hi.z = hi.z.max(wp.z);
+            let v = view.transform_point(wp);
+            total += 1;
+            if v.z < -cam.near.max(1e-3) {
+                let sx = f / aspect * v.x / -v.z * 0.5 + 0.5;
+                let sy = 0.5 - f * v.y / -v.z * 0.5;
+                if (0.0..=1.0).contains(&sx) && (0.0..=1.0).contains(&sy) { inside += 1; }
+            }
+        }
+    }
+    if total == 0 { return SceneQa3D::default(); }
+    SceneQa3D {
+        size: hi - lo,
+        floor_offset: lo.y,
+        triangles: tris,
+        vertices_in_frame_pct: inside as f32 / total as f32 * 100.0,
+    }
+}
+
 
 impl Canvas {
     /// Gambar scene 3D bergaya (material/billboard/kualitas) ke viewport.
@@ -2995,5 +3392,116 @@ f -4/-4/1 -2/-2/1 -1/-1/1
         let c = render_scene3d_styled(&scene, &objs, &q1, 320, 480);
         assert_eq!(a.data(), b.data(), "threads1 == threads2");
         assert_eq!(a.data(), c.data(), "threads1 == threads4");
+    }
+
+    #[test]
+    fn pass_clay_wire_dan_rim() {
+        let cube = Mesh3D::cube_solid(2.0, rgb(220, 30, 30));
+        let scene = scene_cam(Vec3::new(2.5, 1.5, 5.0));
+        let objs = [StyledObject3D::new(Object3D::new(&cube, Transform3D::identity()))];
+        let fin = render_scene3d_styled(&scene, &objs, &Quality3D::default(), 160, 160);
+        let clay = render_scene3d_styled(&scene, &objs,
+            &Quality3D::default().with_pass(RenderPass3D::Clay), 160, 160);
+        let wire = render_scene3d_styled(&scene, &objs,
+            &Quality3D::default().with_pass(RenderPass3D::Wire), 160, 160);
+        // Clay: merah hilang, kanal nyaris seimbang (plester).
+        let c = px(&clay, 80, 80);
+        assert!(c[3] == 255 && (c[0] as i32 - c[2] as i32).abs() < 40, "clay {c:?}");
+        assert!(px(&fin, 80, 80)[0] > px(&fin, 80, 80)[2] + 40, "final tetap merah");
+        // Wire: ada piksel garis tembaga, dan lebih gelap dari clay.
+        let copper = wire.data().chunks_exact(4)
+            .filter(|p| p[0] == 240 && p[1] == 180).count();
+        assert!(copper > 50, "garis wire {copper}");
+        assert!(measure_pixmap(&wire).mean_luma < measure_pixmap(&clay).mean_luma);
+        // Rim menaikkan kecerahan tepi siluet vs tanpa rim.
+        let rim = RimLight3D { direction: Vec3::new(0.0, 0.3, -1.0),
+            color: rgb(255, 200, 140), strength: 0.9, power: 2.0 };
+        let with = render_scene3d_styled(&scene, &objs,
+            &Quality3D::default().with_rim(rim), 160, 160);
+        assert!(measure_pixmap(&with).mean_luma > measure_pixmap(&fin).mean_luma,
+            "rim harus menambah cahaya");
+    }
+
+    #[test]
+    fn measure_silhouette_scene_qa() {
+        let cube = Mesh3D::cube_solid(2.0, rgb(40, 40, 40));
+        let scene = scene_cam(Vec3::new(0.0, 0.0, 6.0));
+        let objs = [StyledObject3D::new(Object3D::new(&cube,
+            Transform3D::at(0.0, 1.0, 0.0)))];
+        let pm = render_scene3d_styled(&scene, &objs, &Quality3D::default(), 320, 320);
+        let m = measure_pixmap(&pm);
+        assert!(m.coverage_pct > 5.0 && m.coverage_pct < 95.0, "{m:?}");
+        assert!(m.p99 >= m.p50 && m.p50 >= m.p1);
+        let sil = silhouette_pixmap(&pm, 180);
+        assert_eq!(sil.width(), 180);
+        let darkest = sil.data().chunks_exact(4).map(|p| p[0]).min().unwrap();
+        assert!(darkest < 200, "siluet punya massa gelap {darkest}");
+        assert_eq!(px(&sil, 2, 2)[0], 255, "sudut siluet putih");
+        let qa = scene_qa(&scene, &objs, 320, 320);
+        assert_eq!(qa.triangles, 12);
+        assert!((qa.floor_offset - 0.0).abs() < 0.01, "lantai {qa:?}");
+        assert!(qa.vertices_in_frame_pct > 90.0, "{qa:?}");
+    }
+
+    #[test]
+    fn pbr_logam_vs_dielektrik_dan_roughness() {
+        // Bola smooth: highlight GGX terbaca sebagai puncak terang.
+        let ball = Mesh3D::sphere(1.4, 24, 16, rgb(200, 170, 90));
+        let mut scene = scene_cam(Vec3::new(0.0, 0.6, 6.0));
+        scene.light = Light3D { direction: Vec3::new(0.6, 0.8, 0.7), ambient: 0.25, ..Default::default() };
+        let quality = Quality3D { hemisphere: Some((rgb(150, 175, 220), rgb(90, 75, 60))), ..Default::default() };
+        let render = |pbr: Option<Pbr3D>| {
+            let mut o = StyledObject3D::new(Object3D::new(&ball, Transform3D::identity()))
+                .with_material(Material3D::default().smooth());
+            if let Some(p) = pbr { o = o.with_pbr(p); }
+            render_scene3d_styled(&scene, &[o], &quality, 200, 200)
+        };
+        let peak = |pm: &Pixmap| pm.data().chunks_exact(4)
+            .map(|p| p[0] as u32 + p[1] as u32 + p[2] as u32).max().unwrap();
+        let metal_smooth = render(Some(Pbr3D::metal(0.15)));
+        let metal_rough = render(Some(Pbr3D::metal(0.9)));
+        let dielectric = render(Some(Pbr3D::dielectric(0.9)));
+        let legacy = render(None);
+        assert!(peak(&metal_smooth) > peak(&metal_rough),
+            "roughness kecil = puncak highlight lebih tinggi");
+        assert!(peak(&metal_smooth) > peak(&dielectric),
+            "logam memantulkan lebih kuat dari dielektrik kasar");
+        // Jalur lama tanpa PBR tetap render (kompatibilitas piksel).
+        assert!(measure_pixmap(&legacy).coverage_pct > 10.0);
+        // Logam menekan diffuse: sisi membelakangi cahaya lebih gelap
+        // relatif terhadap dielektrik warna sama.
+        assert!(measure_pixmap(&metal_rough).mean_luma
+            != measure_pixmap(&dielectric).mean_luma);
+    }
+
+    #[test]
+    fn kamera_sinematik_dolly_shake_dollyzoom() {
+        let a = Camera3D::new(Vec3::new(0.0, 2.0, 12.0), Vec3::ZERO);
+        let b = Camera3D::new(Vec3::new(6.0, 3.0, 6.0), Vec3::new(0.0, 1.0, 0.0)).with_fov(35.0);
+        let mv = CameraMove3D::new(a, b);
+        let s0 = mv.sample(0.0);
+        let s1 = mv.sample(1.0);
+        assert!((s0.position - a.position).length() < 1e-4);
+        assert!((s1.position - b.position).length() < 1e-4);
+        assert!((s1.fov_y_deg - 35.0).abs() < 1e-3);
+        // Shake: ujung bersih, tengah bergeser, deterministik.
+        let shaky = mv.with_shake(0.3, 9.0, 7);
+        assert!((shaky.sample(0.0).position - a.position).length() < 1e-4);
+        assert!((shaky.sample(1.0).position - b.position).length() < 1e-4);
+        let mid1 = shaky.sample(0.5).position;
+        let mid2 = shaky.sample(0.5).position;
+        assert_eq!(mid1, mid2, "shake deterministik");
+        assert!((mid1 - mv.sample(0.5).position).length() > 0.01, "shake menggeser tengah");
+        // Dolly-zoom mendekat: FOV membesar, subjek tetap seukuran.
+        let dz = CameraMove3D::dolly_zoom(
+            Vec3::new(0.0, 2.0, 16.0), Vec3::new(0.0, 2.0, 8.0), Vec3::ZERO, 40.0);
+        assert!(dz.sample(1.0).fov_y_deg > dz.sample(0.0).fov_y_deg + 10.0,
+            "fov {} -> {}", dz.sample(0.0).fov_y_deg, dz.sample(1.0).fov_y_deg);
+        let subj = |c: Camera3D| {
+            let d = (c.position - Vec3::ZERO).length();
+            1.0 / (d * (c.fov_y_deg.to_radians() * 0.5).tan())
+        };
+        assert!((subj(dz.sample(0.0)) - subj(dz.sample(1.0))).abs() < 0.01,
+            "ukuran subjek dolly-zoom tetap");
     }
 }

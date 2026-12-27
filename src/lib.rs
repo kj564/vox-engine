@@ -37,6 +37,14 @@ pub mod scene3d;
 /// untuk scene3d: `use vox_engine::cast::*;`.
 pub mod cast;
 
+/// Artikulasi karakter hierarkis + pose prosedural action (v0.7):
+/// `use vox_engine::rig::*;`.
+pub mod rig;
+
+/// Partikel VFX deterministik kekuatan (api/perisai/tukar tempat/
+/// ledakan/debris/percikan, v0.7): `use vox_engine::vfx::*;`.
+pub mod vfx;
+
 #[derive(Clone, Copy, Debug)]
 pub struct VideoConfig {
     pub width: u32,
