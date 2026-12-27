@@ -3,10 +3,48 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.7.0). The core that our own production needs is
+> Status: **alpha** (v0.8.0). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
 
+
+## v0.8.0 — backend GPU penuh (2026-12-27)
+
+Feature opsional `gpu` (wgpu backend primer: Linux Vulkan, macOS Metal, Windows DX12/Vulkan; GLES/GL sengaja tidak dipakai), default mati
+agar build CPU tetap ringan. Seluruh permukaan render v0.7 jalan di
+GPU tanpa fallback CPU diam-diam di jalur ini; jalur CPU lama tetap
+backend alternatif utuh.
+
+| Fitur | GPU |
+|---|---|
+| Mesh segitiga + depth, cull backface | ya |
+| Tekstur gambar + mip chain | ya |
+| Tekstur prosedural Checker/Brick/Stripes/Noise | ya |
+| Billboard SoftDisc / partikel VFX | ya |
+| Material specular Blinn-Phong, smooth shading | ya (per-piksel) |
+| PBR roughness/metalness GGX+Fresnel+hemisferik | ya |
+| Rim light, point lights (maks 8), fog | ya |
+| Shadow-map PCF 3x3 | ya |
+| Outline siluet dari depth, FXAA-lite, SSAA | ya (pass post GPU) |
+| Rig artikulasi, kamera sinematik | pose/matriks CPU, geometri GPU |
+| Pass Final/Clay/Wire | ya |
+| Bloom/grade/subtitle/teks 2D | lapisan contoh di atas Pixmap, bukan engine |
+
+API: `vox_engine::gpu::GpuRenderer::new()` lalu
+`render(&scene, &objects, &quality, w, h)` — API scene yang sama
+(`Scene3D`/`StyledObject3D`/`Quality3D`), hasil `Pixmap`
+premultiplied sama bentuknya dengan CPU. Shading GPU per-piksel,
+CPU per-muka/per-vertex, jadi highlight dan point-light di bidang
+besar lebih halus/kuat di GPU; rasterisasi GPU tidak bit-identik
+antar vendor. Paritas diukur PSNR, bukan kesamaan bit.
+
+Bukti VM (software Vulkan llvmpipe, BUKAN GPU asli): showcase action
+540x960 final mean_abs_diff 13,16 PSNR 19,4 dB lawan CPU (selisih
+terbesar point-light per-piksel di tanah), clay 10,91/22,5 dB, wire
+12,32/20,6 dB; tes 70 -> 74 hijau dengan feature gpu. Bukti GPU
+asli disiapkan untuk Colab Tesla T4: `docs/colab-gpu.ipynb`
+(Run All) + `docs/COLAB_GPU.md`. Jalankan lokal:
+`cargo run --release --features gpu --example gpu_showcase`.
 
 ## v0.7.0 — action update (2026-12-27)
 

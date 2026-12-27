@@ -57,7 +57,7 @@ impl Vec3 {
     pub fn lerp(self, o: Vec3, t: f32) -> Vec3 {
         self + (o - self) * t
     }
-    fn is_finite(self) -> bool {
+    pub(crate) fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 }
@@ -1000,6 +1000,8 @@ impl TextureImage {
         Ok(Self::new(pm))
     }
 
+    /// Mip chain lengkap untuk backend GPU (v0.8).
+    pub(crate) fn levels(&self) -> &[Pixmap] { &self.levels }
     pub fn width(&self) -> u32 { self.levels[0].width() }
     pub fn height(&self) -> u32 { self.levels[0].height() }
     pub fn mip_levels(&self) -> usize { self.levels.len() }

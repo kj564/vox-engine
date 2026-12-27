@@ -45,6 +45,13 @@ pub mod rig;
 /// ledakan/debris/percikan, v0.7): `use vox_engine::vfx::*;`.
 pub mod vfx;
 
+/// Backend GPU penuh (v0.8, feature `gpu`): seluruh permukaan render
+/// scene3d (mesh/tekstur/PBR/rim/point/shadow PCF/fog/outline/
+/// billboard/pass clay-wire/FXAA/SSAA) di wgpu — Vulkan/Metal/DX12/
+/// GLES. Default mati; jalur CPU tetap backend alternatif utuh.
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
 #[derive(Clone, Copy, Debug)]
 pub struct VideoConfig {
     pub width: u32,
