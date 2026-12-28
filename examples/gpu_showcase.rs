@@ -273,4 +273,26 @@ fn main() {
     }
     let gpu_ms = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
     println!("benchmark 540x960 final_quality {n} frame: CPU {cpu_ms:.1} ms/frame | GPU {gpu_ms:.1} ms/frame (checksum {checksum})");
+
+    // Jalur pipelined ring Gemini (in_flight=3) + timer tiga tahap:
+    // angka inilah yang dibandingkan di T4 untuk utilisasi GPU.
+    let mut pipe = renderer.pipeline(540, 960, 3);
+    let mut drained = 0usize;
+    for i in 0..n {
+        let (s, o, q) = build(&m, t + i as f32 * 0.04);
+        if let Some(f) = pipe.push(&s, &o, &q).expect("push pipeline") {
+            checksum = checksum.wrapping_add(f.pixmap.data()[12345] as u64);
+            drained += 1;
+        }
+    }
+    let (rest, stats) = pipe.finish().expect("finish pipeline");
+    drained += rest.len();
+    println!("benchmark pipelined ring in_flight=3: {stats} | frame keluar {drained} (checksum {checksum})");
+    // Environment satu run (Gemini putaran kelima): contoh ini
+    // tidak memakai ffmpeg; encode di stats pipelined = 0 karena
+    // showcase tidak mengukur callback encode.
+    match std::env::var("VOX_FFMPEG_FLAGS") {
+        Ok(flags) => println!("env ffmpeg_flags (VOX_FFMPEG_FLAGS): {flags}"),
+        Err(_) => println!("env ffmpeg: tidak dipakai contoh showcase ini (tanpa flag ffmpeg)"),
+    }
 }

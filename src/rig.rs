@@ -525,6 +525,105 @@ impl Pose3D {
     }
 }
 
+/// Hasil kunci kaki stance (foot-locked grounding, kritik Gemini
+/// atas showcase v0.9: sepatu depan melayang saat bob puncak
+/// karena seluruh hero diangkat bob). `hip` adalah posisi panggul
+/// yang sudah dikunci, `knee` hasil IK dua segmen, `ankle` persis
+/// target yang diminta (tidak digeser).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootLockedLeg {
+    pub hip: Vec3,
+    pub knee: Vec3,
+    pub ankle: Vec3,
+}
+
+/// Kunci `hip_y` dari kaki stance yang menapak: ankle target tetap
+/// persis di tempatnya (mis. sol sepatu di y=0, ankle di tinggi
+/// pergelangan), dan tinggi panggul yang diinginkan (`hip.y`)
+/// di-clamp ke rentang yang benar-benar bisa dicapai dua segmen
+/// kaki (`upper_len` paha, `lower_len` betis) dari ankle itu.
+/// Bob yang masih dalam rentang diserap tekukan lutut, bukan
+/// mengangkat kaki; bob berlebih berhenti di kaki hampir lurus
+/// (sisa tekuk `1e-3` agar lutut tidak snap/terbalik), bukan
+/// menyeret ankle dari tanah. `pole` = arah tekuk lutut yang
+/// diinginkan (karakter menghadap +Z: `Vec3::new(0.0, 0.0, 1.0)`).
+///
+/// Ini kebalikan animasi bob naif (angkat root, kaki ikut
+/// melayang): di sini tanah yang jadi acuan, panggul yang
+/// menyesuaikan. Murni deterministik, tanpa state.
+pub fn foot_locked_leg(
+    hip: Vec3,
+    ankle_target: Vec3,
+    upper_len: f32,
+    lower_len: f32,
+    pole: Vec3,
+) -> FootLockedLeg {
+    let upper = upper_len.max(1e-4);
+    let lower = lower_len.max(1e-4);
+    let dx = hip.x - ankle_target.x;
+    let dz = hip.z - ankle_target.z;
+    let horizontal2 = dx * dx + dz * dz;
+    // Jarak panggul-ankle wajib di [|upper-lower|, upper+lower];
+    // terjemahkan ke batas hip_y pada offset horizontal ini.
+    let max_reach = (upper + lower - 1e-3).max(1e-3);
+    let min_reach = (upper - lower).abs() + 1e-3;
+    let max_dy = (max_reach * max_reach - horizontal2).max(0.0).sqrt();
+    let min_dy = (min_reach * min_reach - horizontal2).max(0.0).sqrt();
+    let hip_y = hip
+        .y
+        .clamp(ankle_target.y + min_dy, ankle_target.y + max_dy);
+    let hip = Vec3::new(hip.x, hip_y, hip.z);
+
+    // IK dua segmen analitik: proyeksi lutut pada sumbu
+    // panggul->ankle sejauh `a`, tinggi tegak lurus `h`.
+    let axis = ankle_target - hip;
+    let dist = axis.length().clamp(min_reach, max_reach);
+    let dir = if axis.length() > 1e-9 {
+        axis * (1.0 / axis.length())
+    } else {
+        Vec3::new(0.0, -1.0, 0.0)
+    };
+    let a = (upper * upper - lower * lower + dist * dist) / (2.0 * dist);
+    let h = (upper * upper - a * a).max(0.0).sqrt();
+    // Komponen pole yang tegak lurus sumbu kaki = arah lutut.
+    let mut bend = pole - dir * pole.dot(dir);
+    if bend.length() < 1e-6 {
+        bend = Vec3::new(0.0, 0.0, 1.0) - dir * dir.z;
+    }
+    let bend = bend.normalize();
+    let knee = hip + dir * a + bend * h;
+    FootLockedLeg { hip, knee, ankle: ankle_target }
+}
+
+/// Parameter contact shadow dari ketinggian kaki/badan di atas
+/// tanah (helper desain Gemini, putaran foot-locked grounding;
+/// diberikan belum ter-compile di pihaknya, di sini diterapkan
+/// dan dibuktikan tes): makin tinggi, bayangan kontak makin
+/// pudar dan makin lebar, falloff kuadratik
+/// `1 / (1 + (h/0,45)^2)` — di tanah opacity/radius persis
+/// basis, di h=0,45 opacity separuh, jauh di atas tanah nyaris
+/// hilang tapi tetap melebar terbatas (maks 1,9x radius basis),
+/// tidak meledak. Pasangan alami `Material3D::contact_shadow`
+/// (opacity -> strength, radius -> skala decal).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactShadowParams {
+    pub opacity: f32,
+    pub radius: f32,
+}
+
+pub fn contact_shadow_params(
+    height_above_ground: f32,
+    base_opacity: f32,
+    base_radius: f32,
+) -> ContactShadowParams {
+    let h = height_above_ground.max(0.0);
+    let falloff = 1.0 / (1.0 + (h / 0.45) * (h / 0.45));
+    ContactShadowParams {
+        opacity: base_opacity.clamp(0.0, 1.0) * falloff,
+        radius: base_radius.max(0.0) * (1.0 + 0.9 * (1.0 - falloff)),
+    }
+}
+
 fn rot(p: &mut Pose3D, joint: usize, x_deg: f32, y_deg: f32, z_deg: f32) {
     p.set_rotation(joint, Vec3::new(x_deg, y_deg, z_deg));
 }
@@ -910,6 +1009,68 @@ mod tests {
         assert!(windup.rotation(joint::RAHANG).x > 25.0);
         assert!(slam.rotation(joint::RAHANG).x > 25.0);
         assert!(slam.root_position.y < windup.root_position.y);
+    }
+
+    #[test]
+    fn foot_locked_stance_ankle_never_leaves_ground_during_bob() {
+        // Ankle stance menapak (sol y=0, ankle 0,13), panggul
+        // ber-bob naik-turun: ankle persis tetap, panjang segmen
+        // persis, lutut menekuk ke depan menyerap bob.
+        let ankle = Vec3::new(-0.18, 0.13, 0.30);
+        let mut knee_z_at_low = 0.0;
+        let mut knee_z_at_high = 0.0;
+        for (i, bob) in [0.0f32, 0.03, 0.06, 0.09, 0.20, 0.60].iter().enumerate() {
+            let leg = foot_locked_leg(
+                Vec3::new(-0.18, 1.02 + bob, 0.0),
+                ankle,
+                0.52,
+                0.52,
+                Vec3::new(0.0, 0.0, 1.0),
+            );
+            assert_eq!(leg.ankle, ankle, "ankle stance tidak boleh bergeser");
+            assert!(approx((leg.knee - leg.hip).length(), 0.52, 1e-4), "paha tetap 0,52");
+            assert!(approx((leg.ankle - leg.knee).length(), 0.52, 1e-4), "betis tetap 0,52");
+            assert!(leg.knee.z > leg.hip.z, "lutut menekuk ke depan: {:?}", leg.knee);
+            if i == 0 {
+                knee_z_at_low = leg.knee.z;
+            }
+            if i == 3 {
+                knee_z_at_high = leg.knee.z;
+            }
+            if *bob > 0.2 {
+                // Bob berlebih: hip_y berhenti di jangkauan kaki,
+                // bukan menyeret ankle naik.
+                assert!(leg.hip.y < 1.02 + bob, "hip_y terkunci jangkauan: {}", leg.hip.y);
+                assert!(leg.hip.y > 1.05, "tetap setinggi kaki hampir lurus");
+            }
+        }
+        assert!(
+            knee_z_at_low > knee_z_at_high,
+            "bob rendah = lutut lebih menekuk ({knee_z_at_low}) daripada bob tinggi ({knee_z_at_high})"
+        );
+    }
+
+    #[test]
+    fn contact_shadow_params_quadratic_fade_and_widen() {
+        // Di tanah: persis basis. Makin tinggi: opacity turun
+        // kuadratik, radius melebar terbatas, monoton.
+        let ground = contact_shadow_params(0.0, 0.9, 0.4);
+        assert!(approx(ground.opacity, 0.9, 1e-6));
+        assert!(approx(ground.radius, 0.4, 1e-6));
+        let half = contact_shadow_params(0.45, 0.9, 0.4);
+        assert!(approx(half.opacity, 0.45, 1e-6), "h=0,45 opacity separuh: {}", half.opacity);
+        assert!(half.radius > ground.radius, "terangkat = melebar");
+        let mut prev = ground;
+        for h in [0.1f32, 0.25, 0.5, 1.0, 2.0, 10.0] {
+            let p = contact_shadow_params(h, 0.9, 0.4);
+            assert!(p.opacity < prev.opacity, "opacity monoton turun di h={h}");
+            assert!(p.radius >= prev.radius, "radius monoton naik di h={h}");
+            assert!(p.radius <= 0.4 * 1.9 + 1e-6, "radius terbatas 1,9x basis");
+            prev = p;
+        }
+        assert!(prev.opacity < 0.01, "jauh di atas tanah nyaris hilang");
+        // Negatif dianggap menapak, basis di-clamp.
+        assert_eq!(contact_shadow_params(-1.0, 2.0, 0.4).opacity, 1.0);
     }
 
     #[test]

@@ -3,10 +3,78 @@
 **A lightweight Rust alternative to [Remotion](https://www.remotion.dev) —
 declarative video compositions rendered natively, no headless browser.**
 
-> Status: **alpha** (v0.8.0). The core that our own production needs is
+> Status: **alpha** (v0.9.0). The core that our own production needs is
 > covered and proven in a real render; the rest is mapped honestly in the
 > feature table below. APIs may change.
 
+
+## v0.9.0 — teks menempel 3D + clothes simulation (2026-12-28)
+
+Perintah imi: kualitas naik, teks selama ini tidak benar-benar
+menempel ke model 3D dan tidak ada clothes simulation. Checklist
+risiko + fondasi solver dari Gemini (kolaborator AI, putaran
+kualitas lewat muse workspace) diterapkan dan dikreditkan di
+`docs/KOLABORASI_GEMINI.md`.
+
+**Teks permukaan** (`src/surface_text.rs`): teks dirender sekali ke
+tekstur ber-mip (warna, outline, bold semu, alignment, padding,
+latar transparan/solid), lalu ditempel ber-UV + normal analitik ke
+bidang datar (`SurfaceText::flat`/`flat_sized`), patch silinder
+(`cylinder_patch`, dinding lengkung/gelas/tiang), atau patch bola
+(`sphere_patch`). Objek scene biasa: ikut perspektif, oklusi,
+cahaya, shadow-map, fog di CPU dan GPU — bukan overlay layar.
+`bake_text_into_texture` membakar teks ke tekstur UV mesh yang
+sudah ada (anti z-fighting untuk baju/cape; decal terpisah memakai
+`lift` offset normal). Renderer kini menghormati alpha tekstur
+gambar di CPU+GPU (unpremultiply tepi glyph, urutan transparan,
+decal tidak melempar bayangan kotak); sampler GPU anisotropy 8x,
+CPU mip isotropik (batas jujur: sudut sangat miring melunak).
+
+**Clothes simulation** (`src/cloth.rs`): kain Verlet grid
+partikel, constraint struktural 1.0 + shear 0.75 + bend 0.12,
+damping 0.99, gravitasi, angin + turbulensi deterministik
+(posisi+waktu+seed), pin dan anchor bergerak mengikuti rig,
+collision plane/sphere/capsule/box dengan proyeksi di dalam loop
+constraint, hard strain clamping struktural post-pass
+(`config.max_strain`, default 0,05; showcase strain struktural
+cape 0,42 -> 0,052), fold AO per vertex (`config.fold_ao`,
+lembah lipatan 0,65..1,0, sisi belakang tetap terang, lewat
+warna muka agar CPU+GPU sama), timestep tetap 120 Hz + akumulator (stabil
+24/30/60 fps, input sama = posisi bit-sama). Preset `cape`,
+`flag`, `curtain`, `skirt` (wrap seam), `shirt_panel`. Mesh dua
+sisi berketebalan + hem, normal halus berlawanan, UV belakang
+dicerminkan agar logo terbaca dari kedua sisi; teks/logo di
+tekstur kain ikut melengkung lipatan. Belum ada self-collision.
+
+**Polesan visual (kritik Gemini atas showcase, 68 -> 80-81):**
+material engine reusable CPU+GPU rumus identik —
+`Texture3D::GroundChecker` / `Material3D::ground_checker`
+(checker tanah kontras 8% luminansi, `subtle_ground_factor`,
+memudar mengikuti fog ke horizon) dan
+`Texture3D::ContactShadow` / `Material3D::contact_shadow`
+(decal elips falloff kuadratik `soft_contact_shadow_alpha`,
+tepi alpha nol mulus, bukan cakram berpinggiran tajam).
+Showcase: kaki dua segmen asimetris (depan menekuk menapak,
+belakang toe-off, panggul beda tinggi).
+
+**Foot-locked grounding (kritik Gemini atas showcase
+83-84):** helper reusable `rig::foot_locked_leg` mengunci
+`hip_y` dari kaki stance yang menapak y=0 (IK dua segmen,
+bob diserap tekukan lutut, ankle tidak pernah diseret dari
+tanah) dan `rig::contact_shadow_params` memberi opacity/
+radius contact shadow dari ketinggian kaki dengan falloff
+kuadratik `1/(1+(h/0,45)^2)` (terangkat = pudar + melebar
+terbatas 1,9x). Showcase memakai gait stance/swing per
+frame dengan contact shadow per kaki; deviasi sol stance
+terukur 0,000000.
+
+Bukti: `cargo run --release --example cloth_text_showcase`
+(hero bercape berlogo VOX, dinding lengkung MARTAPURA, papan
+GERBANG, bendera kain VOX; frame kunci + contact sheet + video
+vertikal) dan `cargo run --release --example cloth_bench`
+(solver 24x18 ms/frame). Target Gemini: solver 0,15-0,35
+ms/frame + upload <0,1 ms di T4; angka lokal VM dicatat di
+laporan pengiriman dengan konteks beban mesin.
 
 ## v0.8.0 — backend GPU penuh (2026-12-27)
 
@@ -19,7 +87,7 @@ backend alternatif utuh.
 |---|---|
 | Mesh segitiga + depth, cull backface | ya |
 | Tekstur gambar + mip chain | ya |
-| Tekstur prosedural Checker/Brick/Stripes/Noise | ya |
+| Tekstur prosedural Checker/Brick/Stripes/Noise/GroundChecker/ContactShadow | ya |
 | Billboard SoftDisc / partikel VFX | ya |
 | Material specular Blinn-Phong, smooth shading | ya (per-piksel) |
 | PBR roughness/metalness GGX+Fresnel+hemisferik | ya |
@@ -45,6 +113,17 @@ terbesar point-light per-piksel di tanah), clay 10,91/22,5 dB, wire
 asli disiapkan untuk Colab Tesla T4: `docs/colab-gpu.ipynb`
 (Run All) + `docs/COLAB_GPU.md`. Jalankan lokal:
 `cargo run --release --features gpu --example gpu_showcase`.
+
+Render berurutan (video) memakai jalur pipelined
+`GpuRenderer::pipeline(w, h, in_flight)` / `render_sequence`:
+readback ring buffer triple-buffering tulisan Gemini (kolaborator
+AI, putaran pertama 28 Dec 2026, `src/readback_ring.rs`) menguras
+frame tertua, bukan menunggu frame yang baru disubmit, dengan timer
+tiga tahap `cpu_record`/`gpu_wait`/`encode`
+(`GpuSequenceStats`). Piksel identik jalur sinkron `render`
+(dibuktikan tes); benchmark
+`cargo run --release --features gpu --example gpu_pipeline_bench`.
+Catatan kolaborasi: `docs/KOLABORASI_GEMINI.md`.
 
 ## v0.7.0 — action update (2026-12-27)
 

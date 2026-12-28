@@ -864,6 +864,16 @@ impl<'a> Object3D<'a> {
 /// sumbu dominan normal) sehingga balok/jalan/dinding langsung bertekstur.
 /// `SoftDisc` khusus billboard uap/glow: alpha radial dari koordinat lokal
 /// quad −0,5..0,5 (pakai `Mesh3D::quad(1.0, 1.0, ..)` + skala transform).
+/// `GroundChecker`: checker tanah kontras rendah (sel gelap 0,92 =
+/// beda luminansi 8%) yang memudar ke warna dasar mengikuti fog/jarak
+/// horizon, agar tanah tidak mendominasi frame (kritik Gemini
+/// putaran polesan visual v0.9, fungsi `subtle_ground_factor`).
+/// `ContactShadow`: decal elips di tanah, alpha radial falloff
+/// kuadratik dari koordinat lokal `plane_rect(2, 2)` −1..1, tepi
+/// nol mulus tanpa pinggiran cakram tajam (fungsi Gemini
+/// `soft_contact_shadow_alpha`); pakai warna muka gelap ber-alpha
+/// + `Material3D::contact_shadow(kekuatan)`, skala transform =
+/// jari-jari elips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Texture3D {
     None,
@@ -872,6 +882,8 @@ pub enum Texture3D {
     Stripes,
     Noise,
     SoftDisc,
+    GroundChecker,
+    ContactShadow,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -903,6 +915,15 @@ impl Material3D {
     pub fn smooth(mut self) -> Self {
         self.smooth = true;
         self
+    }
+    /// Tanah checker halus: kontras 8% + fade fog (Gemini).
+    pub fn ground_checker(scale: f32) -> Self {
+        Self::textured(Texture3D::GroundChecker, scale)
+    }
+    /// Decal contact shadow lembut; `strength` 0..1 mengalikan
+    /// alpha falloff kuadratik (di atas alpha warna muka).
+    pub fn contact_shadow(strength: f32) -> Self {
+        Self { texture_strength: strength.clamp(0.0, 1.0), ..Self::textured(Texture3D::ContactShadow, 1.0) }
     }
     pub fn glossy(specular: f32, shininess: f32) -> Self {
         Self { specular: specular.clamp(0.0, 1.0), shininess: shininess.max(1.0), ..Default::default() }
@@ -945,6 +966,7 @@ impl Pbr3D {
 #[derive(Clone, Debug)]
 pub struct TextureImage {
     levels: Vec<Pixmap>,
+    has_alpha: bool,
 }
 
 impl TextureImage {
@@ -981,8 +1003,14 @@ impl TextureImage {
             }
             levels.push(next);
         }
-        Self { levels }
+        let has_alpha = levels[0].data().chunks_exact(4).any(|px| px[3] < 255);
+        Self { levels, has_alpha }
     }
+
+    /// Ada piksel alpha < 255 (decal teks/logo transparan): renderer
+    /// memperlakukan objeknya sebagai transparan (urutan belakang-
+    /// ke-depan, blend per piksel, tidak melempar bayangan kotak).
+    pub fn has_alpha(&self) -> bool { self.has_alpha }
 
     /// Muat PNG/JPEG dari file jadi tekstur ber-mip (premultiplied).
     pub fn load(path: &std::path::Path) -> Result<TextureImage, String> {
@@ -1362,6 +1390,9 @@ struct PreparedTri {
     uv: [[f32; 2]; 3],
     /// Indeks ke daftar tekstur gambar render ini; -1 = tidak ada.
     tex_img: i32,
+    /// Tekstur ber-alpha (decal): blend per piksel, tanpa bayangan
+    /// kotak penuh, tanpa jalur cepat opak.
+    tex_alpha: bool,
     /// Warna per sudut untuk smooth shading.
     vert_rgb: [(f32, f32, f32); 3],
     smooth: bool,
@@ -1375,6 +1406,24 @@ fn hash_cell(x: i32, y: i32, z: i32) -> f32 {
     ((h ^ (h >> 16)) & 0xffff) as f32 / 65535.0
 }
 
+/// Alpha contact shadow lembut (desain Gemini, putaran polesan
+/// visual v0.9): falloff kuadratik `(1-r^2)^2` pada koordinat
+/// lokal ternormalisasi −1..1; 1 di pusat, 0 di tepi, turunan nol
+/// di tepi sehingga tidak ada pinggiran cakram tajam. Identik
+/// CPU/GPU (WGSL memakai rumus yang sama).
+pub fn soft_contact_shadow_alpha(x: f32, z: f32) -> f32 {
+    let t = (1.0 - (x * x + z * z)).clamp(0.0, 1.0);
+    t * t
+}
+
+/// Faktor luminansi checker tanah halus (desain Gemini): sel
+/// gelap 0,92 (beda 8%, di rentang saran 6-10%), memudar ke 1,0
+/// saat `fog_t` -> 1 (jarak horizon). Identik CPU/GPU.
+pub fn subtle_ground_factor(u: f32, v: f32, fog_t: f32) -> f32 {
+    let dark = if (u.floor() as i32 + v.floor() as i32) & 1 == 0 { 0.0 } else { 1.0 };
+    1.0 - 0.08 * dark * (1.0 - fog_t.clamp(0.0, 1.0))
+}
+
 /// Pola dari koordinat pola (u,v) yang sudah diskalakan — jalur cepat
 /// raster menginterpolasi u/v linear per span, tanpa dunia per piksel.
 fn sample_pattern(tex: Texture3D, u: f32, v: f32) -> f32 {
@@ -1382,6 +1431,9 @@ fn sample_pattern(tex: Texture3D, u: f32, v: f32) -> f32 {
         Texture3D::Checker => {
             if (u.floor() as i32 + v.floor() as i32) & 1 == 0 { 1.0 } else { 0.72 }
         }
+        // Tanpa fog di sini; fade jarak diterapkan pemanggil lewat
+        // kekuatan efektif (1-fog_t) agar jalur fixed sama.
+        Texture3D::GroundChecker => subtle_ground_factor(u, v, 0.0),
         Texture3D::Stripes => if u.fract() < 0.5 { 1.0 } else { 0.78 },
         Texture3D::Brick => {
             let row = v.floor();
@@ -1400,6 +1452,9 @@ fn sample_pattern_fixed(tex: Texture3D, u: i32, v: i32) -> i32 {
         Texture3D::Checker => {
             if ((u >> 16) + (v >> 16)) & 1 == 0 { 256 } else { 184 }
         }
+        Texture3D::GroundChecker => {
+            if ((u >> 16) + (v >> 16)) & 1 == 0 { 256 } else { 236 }
+        }
         Texture3D::Stripes => if (u & 0xffff) < 0x8000 { 256 } else { 200 },
         Texture3D::Brick => {
             let row = v >> 16;
@@ -1415,27 +1470,36 @@ fn sample_pattern_fixed(tex: Texture3D, u: i32, v: i32) -> i32 {
 }
 
 /// Sampel tekstur gambar bilinear, wrap repeat, v OBJ (bawah=0)
-/// dibalik ke koordinat gambar (atas=0). Mengembalikan RGB 0..1
-/// dari piksel premultiplied (tekstur opak diasumsikan).
-fn sample_image(pm: &Pixmap, u: f32, v: f32) -> (f32, f32, f32) {
+/// dibalik ke koordinat gambar (atas=0). Mengembalikan RGBA 0..1
+/// dengan RGB di-unpremultiply (warna decal tepi tidak menghitam)
+/// dan alpha asli tekstur (v0.9: latar transparan teks/logo
+/// permukaan dihormati, dulu alpha tekstur diabaikan).
+fn sample_image(pm: &Pixmap, u: f32, v: f32) -> (f32, f32, f32, f32) {
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     if w <= 0 || h <= 0 {
-        return (1.0, 1.0, 1.0);
+        return (1.0, 1.0, 1.0, 1.0);
     }
     let x = (u - u.floor()) * w as f32 - 0.5;
     let y = (1.0 - (v - v.floor())) * h as f32 - 0.5;
     let (x0, y0) = (x.floor() as i32, y.floor() as i32);
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);
     let data = pm.data();
-    let tap = |xx: i32, yy: i32| -> (f32, f32, f32) {
+    let tap = |xx: i32, yy: i32| -> (f32, f32, f32, f32) {
         let o = (((yy.rem_euclid(h)) * w + xx.rem_euclid(w)) * 4) as usize;
-        (data[o] as f32, data[o + 1] as f32, data[o + 2] as f32)
+        (data[o] as f32, data[o + 1] as f32, data[o + 2] as f32, data[o + 3] as f32)
     };
     let (a, b, c, d) = (tap(x0, y0), tap(x0 + 1, y0), tap(x0, y0 + 1), tap(x0 + 1, y0 + 1));
     let mix = |p: f32, q: f32, r: f32, t: f32| {
         ((p + (q - p) * fx) + ((r + (t - r) * fx) - (p + (q - p) * fx)) * fy) / 255.0
     };
-    (mix(a.0, b.0, c.0, d.0), mix(a.1, b.1, c.1, d.1), mix(a.2, b.2, c.2, d.2))
+    let alpha = mix(a.3, b.3, c.3, d.3);
+    let unpremul = |v: f32| if alpha > 0.004 { (v / alpha).min(1.0) } else { 0.0 };
+    (
+        unpremul(mix(a.0, b.0, c.0, d.0)),
+        unpremul(mix(a.1, b.1, c.1, d.1)),
+        unpremul(mix(a.2, b.2, c.2, d.2)),
+        alpha,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1451,7 +1515,7 @@ impl ImageRef<'_> {
             ImageRef::Mipped(t) => (t.width(), t.height()),
         }
     }
-    fn sample(&self, u: f32, v: f32, lod: f32) -> (f32, f32, f32) {
+    fn sample(&self, u: f32, v: f32, lod: f32) -> (f32, f32, f32, f32) {
         match self {
             ImageRef::Plain(pm) => sample_image(pm, u, v),
             ImageRef::Mipped(t) => {
@@ -1465,6 +1529,9 @@ impl ImageRef<'_> {
 fn pattern_coords(tex: Texture3D, scale: f32, world: Vec3, local: Vec3, normal: Vec3) -> (f32, f32) {
     if tex == Texture3D::SoftDisc {
         return (local.x, local.y);
+    }
+    if tex == Texture3D::ContactShadow {
+        return (local.x, local.z);
     }
     let (u, v) = if normal.x.abs() >= normal.y.abs() && normal.x.abs() >= normal.z.abs() {
         (world.z, world.y)
@@ -1579,8 +1646,9 @@ fn shadow_raster_band(
     tris: &[PreparedTri],
 ) {
     for tri in tris {
-        if tri.rgba.3 < 0.999 {
-            continue; // hanya opak yang melempar bayangan
+        if tri.rgba.3 < 0.999 || tri.tex_alpha {
+            continue; // hanya opak yang melempar bayangan; decal
+            // ber-alpha tidak melempar bayangan kotak penuh
         }
         let mut pts = [(0.0f32, 0.0f32, 0.0f32); 3];
         for i in 0..3 {
@@ -1716,16 +1784,17 @@ fn raster_band(
         let attr_dx = |get: &dyn Fn(usize) -> f32| {
             dex[0] * get(0) * iw[0] + dex[1] * get(1) * iw[1] + dex[2] * get(2) * iw[2]
         };
-        let (dwx, dwy, dwz, dlx, dly) = if textured || shadowed {
+        let (dwx, dwy, dwz, dlx, dly, dlz) = if textured || shadowed {
             (
                 attr_dx(&|i| tri.world[i].x),
                 attr_dx(&|i| tri.world[i].y),
                 attr_dx(&|i| tri.world[i].z),
                 attr_dx(&|i| tri.local[i].x),
                 attr_dx(&|i| tri.local[i].y),
+                attr_dx(&|i| tri.local[i].z),
             )
         } else {
-            (0.0, 0.0, 0.0, 0.0, 0.0)
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         };
 
         // Warna byte premultiplied sekali per segitiga (jalur cepat opak).
@@ -1800,7 +1869,7 @@ fn raster_band(
                     } else {
                         (0.0, 0.0)
                     };
-                    let (nwx, nwy, nwz, nlx, nly) = if textured || shadowed {
+                    let (nwx, nwy, nwz, nlx, nly, nlz) = if textured || shadowed {
                         let base = |get: &dyn Fn(usize) -> f32| {
                             (e[0] + dex[0] * dx0) * get(0) * iw[0]
                                 + (e[1] + dex[1] * dx0) * get(1) * iw[1]
@@ -1812,9 +1881,10 @@ fn raster_band(
                             base(&|i| tri.world[i].z),
                             base(&|i| tri.local[i].x),
                             base(&|i| tri.local[i].y),
+                            base(&|i| tri.local[i].z),
                         )
                     } else {
-                        (0.0, 0.0, 0.0, 0.0, 0.0)
+                        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
                     };
                     // Atribut dunia/lokal linear per span (ujung eksak
                     // perspective-correct): tanpa 5 pembagian per piksel.
@@ -1830,11 +1900,11 @@ fn raster_band(
                                 (nwy + dwy * (len - 1.0)) * inv1,
                                 (nwz + dwz * (len - 1.0)) * inv1,
                             );
-                            let l0 = Vec3::new(nlx * inv0, nly * inv0, 0.0);
+                            let l0 = Vec3::new(nlx * inv0, nly * inv0, nlz * inv0);
                             let l1 = Vec3::new(
                                 (nlx + dlx * (len - 1.0)) * inv1,
                                 (nly + dly * (len - 1.0)) * inv1,
-                                0.0,
+                                (nlz + dlz * (len - 1.0)) * inv1,
                             );
                             (w0, (w1 - w0) * (1.0 / len), l0, (l1 - l0) * (1.0 / len))
                         } else {
@@ -1842,6 +1912,7 @@ fn raster_band(
                         };
                     let (mut u_fix, u_fix_step, mut v_fix, v_fix_step) = if textured
                         && tri.material.texture != Texture3D::SoftDisc
+                        && tri.material.texture != Texture3D::ContactShadow
                     {
                         let len = (x_end - x_start).max(1) as f32;
                         let w_end = world_cur + world_step * (len - 1.0);
@@ -1924,12 +1995,19 @@ fn raster_band(
                         let inv_w = n * inv_area;
                         let idx = row + x as usize;
                         if inv_w > depth[idx] {
-                            if textured && !shadowed && tri.material.texture == Texture3D::SoftDisc {
-                                // Billboard uap/glow jalur byte + skip tepi nol.
-                                let r2 = (u_cur * 2.0).powi(2) + (v_cur * 2.0).powi(2);
+                            if textured && !shadowed && matches!(tri.material.texture, Texture3D::SoftDisc | Texture3D::ContactShadow) {
+                                // Billboard uap/glow + decal contact
+                                // shadow jalur byte + skip tepi nol.
+                                let (r2, am) = if tri.material.texture == Texture3D::ContactShadow {
+                                    let r2 = u_cur * u_cur + v_cur * v_cur;
+                                    (r2, soft_contact_shadow_alpha(u_cur, v_cur)
+                                        * tri.material.texture_strength.clamp(0.0, 1.0))
+                                } else {
+                                    let r2 = (u_cur * 2.0).powi(2) + (v_cur * 2.0).powi(2);
+                                    let aa = (1.0 - r2).clamp(0.0, 1.0);
+                                    (r2, aa * aa * (3.0 - 2.0 * aa))
+                                };
                                 if r2 < 1.0 {
-                                    let aa = 1.0 - r2;
-                                    let am = aa * aa * (3.0 - 2.0 * aa);
                                     let a256 = (sa * am * 255.0) as u32;
                                     if a256 > 2 {
                                         let o = idx * 4;
@@ -1943,9 +2021,9 @@ fn raster_band(
                                         data[o + 3] = (a256 + (data[o + 3] as u32 * ia + 127) / 255) as u8;
                                     }
                                 }
-                            } else if has_image && sa >= 0.999 {
+                            } else if has_image && sa >= 0.999 && !tri.tex_alpha {
                                 depth[idx] = inv_w;
-                                let (ir, ig, ib) = images[tri.tex_img as usize]
+                                let (ir, ig, ib, _) = images[tri.tex_img as usize]
                                     .sample(iu_cur, iv_cur, img_lod);
                                 let lit256 = if shadowed {
                                     shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
@@ -1967,7 +2045,7 @@ fn raster_band(
                                 data[o + 1] = ((g * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
                                 data[o + 2] = ((b * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
                                 data[o + 3] = 255;
-                            } else if tri.smooth && !textured && sa >= 0.999 {
+                            } else if tri.smooth && !textured && !has_image && sa >= 0.999 {
                                 depth[idx] = inv_w;
                                 let lit256 = if shadowed {
                                     shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
@@ -1982,11 +2060,16 @@ fn raster_band(
                                 data[o + 1] = ((g * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
                                 data[o + 2] = ((b * 255.0) as i32 * lit256 >> 8).clamp(0, 255) as u8;
                                 data[o + 3] = 255;
-                            } else if textured && tri.material.texture != Texture3D::SoftDisc && sa >= 0.999 && !tri.smooth {
+                            } else if textured && !matches!(tri.material.texture, Texture3D::SoftDisc | Texture3D::ContactShadow) && sa >= 0.999 && !tri.smooth {
                                 // Tekstur opak jalur byte: pola + fog integer.
                                 depth[idx] = inv_w;
                                 let m256_raw = sample_pattern_fixed(tri.material.texture, u_fix, v_fix);
-                                let strength256 = (tri.material.texture_strength.clamp(0.0, 1.0) * 256.0) as i32;
+                                // GroundChecker memudar mengikuti fog
+                                // (subtle_ground_factor Gemini).
+                                let fade = if tri.material.texture == Texture3D::GroundChecker && fog_active {
+                                    1.0 - ft_cur.clamp(0.0, 1.0)
+                                } else { 1.0 };
+                                let strength256 = (tri.material.texture_strength.clamp(0.0, 1.0) * fade * 256.0) as i32;
                                 let m = (256 - ((256 - m256_raw) * strength256 >> 8)) as f32 / 256.0;
                                 let lit256 = if shadowed {
                                     shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
@@ -2029,11 +2112,12 @@ fn raster_band(
                                     (sr, sg, sb, sa)
                                 };
                                 if has_image {
-                                    let (ir, ig, ib) = images[tri.tex_img as usize]
+                                    let (ir, ig, ib, ia) = images[tri.tex_img as usize]
                                         .sample(iu_cur, iv_cur, img_lod);
                                     r *= ir;
                                     g *= ig;
                                     b *= ib;
+                                    a *= ia;
                                 }
                                 if fog_active {
                                     // ft linear per span (ujung eksak
@@ -2050,10 +2134,16 @@ fn raster_band(
                                             let r2 = (u_cur * 2.0).powi(2) + (v_cur * 2.0).powi(2);
                                             let aa = (1.0 - r2).clamp(0.0, 1.0);
                                             (1.0, aa * aa * (3.0 - 2.0 * aa))
+                                        } else if tri.material.texture == Texture3D::ContactShadow {
+                                            (1.0, soft_contact_shadow_alpha(u_cur, v_cur)
+                                                * tri.material.texture_strength.clamp(0.0, 1.0))
                                         } else {
                                             (sample_pattern(tri.material.texture, u_cur, v_cur), 1.0)
                                         };
-                                        let m = 1.0 - (1.0 - m) * tri.material.texture_strength.clamp(0.0, 1.0);
+                                        let fade = if tri.material.texture == Texture3D::GroundChecker && fog_active {
+                                            1.0 - ft_cur.clamp(0.0, 1.0)
+                                        } else { 1.0 };
+                                        let m = 1.0 - (1.0 - m) * tri.material.texture_strength.clamp(0.0, 1.0) * fade;
                                         r *= m;
                                         g *= m;
                                         b *= m;
@@ -2287,7 +2377,11 @@ pub fn render_scene3d_styled_stats(
     for so in objects {
         let o = &so.object;
         let (_, _, mesh_opaque) = info_of(&mut mesh_info, o.mesh);
-        let opaque = o.tint.alpha() >= 0.999 && mesh_opaque;
+        let tex_alpha = so.texture.map(|t| t.has_alpha()).unwrap_or(false)
+            || so.texture_image
+                .map(|pm| pm.data().chunks_exact(4).any(|px| px[3] < 255))
+                .unwrap_or(false);
+        let opaque = o.tint.alpha() >= 0.999 && mesh_opaque && !tex_alpha;
         let d = o.transform.position - cam.position;
         keys.push((opaque, d.dot(d)));
     }
@@ -2508,6 +2602,11 @@ pub fn render_scene3d_styled_stats(
                         (ImageRef::Plain(t), None, Some(img)) => std::ptr::eq(*t, img),
                         _ => false,
                     }).map(|i| i as i32).unwrap_or(-1) },
+                    tex_alpha: !clay
+                        && (so.texture.map(|t| t.has_alpha()).unwrap_or(false)
+                            || so.texture_image
+                                .map(|pm| pm.data().chunks_exact(4).any(|px| px[3] < 255))
+                                .unwrap_or(false)),
                     vert_rgb: [poly[idxs[0]].rgb, poly[idxs[1]].rgb, poly[idxs[2]].rgb],
                     smooth,
                 });
@@ -3209,6 +3308,55 @@ mod tests {
             &Quality3D::default(), 160, 160);
         let max_of = |pm: &Pixmap| pm.data().chunks_exact(4).map(|p| p[0]).max().unwrap();
         assert!(max_of(&glossy) > max_of(&matte) + 30, "highlight specular muncul");
+    }
+
+
+    #[test]
+    fn ground_checker_halus_dan_contact_shadow_lembut_gemini() {
+        // Rumus Gemini: beda luminansi tepat 8%, fade fog ke 1.
+        assert_eq!(subtle_ground_factor(0.2, 0.2, 0.0), 1.0);
+        assert!((subtle_ground_factor(1.2, 0.2, 0.0) - 0.92).abs() < 1e-6);
+        assert_eq!(subtle_ground_factor(1.2, 0.2, 1.0), 1.0);
+        // Falloff kuadratik: pusat 1, tepi 0, monoton turun.
+        assert_eq!(soft_contact_shadow_alpha(0.0, 0.0), 1.0);
+        assert_eq!(soft_contact_shadow_alpha(1.0, 0.0), 0.0);
+        assert_eq!(soft_contact_shadow_alpha(0.9, 0.9), 0.0);
+        let mid = soft_contact_shadow_alpha(0.5, 0.0);
+        assert!((mid - 0.5625).abs() < 1e-6, "mid {mid}");
+        assert!(soft_contact_shadow_alpha(0.9, 0.0) < 0.04, "tepi nyaris nol, tanpa pinggiran tajam");
+
+        // Render: tanah ground-checker berubah halus saja (tidak
+        // sekeras Checker lama), contact shadow menggelapkan pusat
+        // jauh lebih kuat daripada tepinya.
+        let ground = Mesh3D::plane_rect(16.0, 16.0, rgb(210, 210, 210));
+        let decal = Mesh3D::plane_rect(2.0, 2.0, Color::from_rgba(0.05, 0.06, 0.05, 0.85).unwrap());
+        let scene = Scene3D::new(Camera3D::new(Vec3::new(0.0, 7.0, 8.0), Vec3::ZERO));
+        let plain = render_scene3d_styled(&scene,
+            &[StyledObject3D::new(Object3D::new(&ground, Transform3D::identity()))],
+            &Quality3D::default(), 200, 200);
+        let halus = render_scene3d_styled(&scene,
+            &[StyledObject3D::new(Object3D::new(&ground, Transform3D::identity()))
+                .with_material(Material3D::ground_checker(1.0))],
+            &Quality3D::default(), 200, 200);
+        let keras = render_scene3d_styled(&scene,
+            &[StyledObject3D::new(Object3D::new(&ground, Transform3D::identity()))
+                .with_material(Material3D::textured(Texture3D::Checker, 1.0))],
+            &Quality3D::default(), 200, 200);
+        let max_diff = |a: &Pixmap, b: &Pixmap| a.data().chunks_exact(4).zip(b.data().chunks_exact(4))
+            .map(|(x, y)| (x[0] as i32 - y[0] as i32).abs()).max().unwrap();
+        assert!(max_diff(&plain, &halus) <= 20, "ground halus maks {}", max_diff(&plain, &halus));
+        assert!(max_diff(&plain, &keras) > max_diff(&plain, &halus) * 2, "checker lama jauh lebih keras");
+
+        let with_decal = render_scene3d_styled(&scene, &[
+            StyledObject3D::new(Object3D::new(&ground, Transform3D::identity())),
+            StyledObject3D::new(Object3D::new(&decal, Transform3D::at(0.0, 0.02, 0.0).scaled(1.6, 1.0, 1.1)))
+                .with_material(Material3D::contact_shadow(1.0)),
+        ], &Quality3D::default(), 200, 200);
+        // Pusat layar (decal) gelap kuat; jauh dari decal sama persis.
+        let center_drop = plain.data()[((100 * 200 + 100) * 4) as usize] as i32
+            - with_decal.data()[((100 * 200 + 100) * 4) as usize] as i32;
+        assert!(center_drop > 60, "pusat contact shadow menggelap {center_drop}");
+        assert_eq!(px(&plain, 8, 190), px(&with_decal, 8, 190), "di luar decal tidak berubah");
     }
 
     #[test]

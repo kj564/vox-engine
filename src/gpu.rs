@@ -3,7 +3,8 @@
 //! Seluruh permukaan render scene3d v0.7 jalan di GPU, tanpa fallback
 //! CPU diam-diam di jalur ini:
 //! mesh bertekstur gambar + mip chain, tekstur prosedural
-//! (Checker/Brick/Stripes/Noise/SoftDisc), material specular
+//! (Checker/Brick/Stripes/Noise/SoftDisc/GroundChecker/
+//! ContactShadow), material specular
 //! Blinn-Phong, PBR roughness/metalness (GGX + Fresnel Schlick +
 //! refleksi hemisferik), rim light, point lights (maks 8), shadow-map
 //! PCF 3x3, fog, outline siluet dari depth, billboard partikel VFX,
@@ -73,6 +74,311 @@ pub struct GpuFrame {
     /// Waktu dinding submit+readback frame ini (ms). Termasuk baca
     /// balik piksel ke CPU; render murni tanpa readback lebih cepat.
     pub ms: f64,
+    /// Tahap 1 timer Gemini: CPU membangun geometri, mengunggah
+    /// buffer/tekstur, dan merekam command buffer (ms).
+    pub cpu_record_ms: f64,
+    /// Tahap 2 timer Gemini: menunggu GPU + readback piksel (ms).
+    /// Di jalur pipelined ini waktu drain frame tertua, bukan frame
+    /// yang baru disubmit.
+    pub gpu_wait_ms: f64,
+    /// Bagian gpu_wait yang murni menunggu GPU/map (poll_wait,
+    /// Gemini putaran kelima).
+    pub poll_wait_ms: f64,
+    /// Bagian gpu_wait yang menyalin baris readback tanpa
+    /// padding di CPU (strip_padding_memcpy).
+    pub strip_padding_ms: f64,
+}
+
+/// Frame awal yang dianggap cold start (alokasi pool/cache,
+/// kompilasi pipeline driver) dan dibuang dari persentil
+/// steady-state, dilaporkan terpisah (Gemini putaran kelima).
+pub const COLD_START_FRAMES: usize = 5;
+
+/// Persentil nearest-rank atas sampel ms (murni std, teruji):
+/// p50 median, p95 ekor, p100 max. Sampel kosong = 0.
+pub fn percentile_ms(samples: &[f64], p: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let rank = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+/// Ringkasan satu tahap timer: rata-rata + p50/p95/max atas
+/// sampel steady-state (cold start dibuang).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageStats {
+    pub samples: usize,
+    pub mean_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+}
+
+impl StageStats {
+    pub fn from_samples(samples: &[f64]) -> Self {
+        if samples.is_empty() {
+            return Self::default();
+        }
+        Self {
+            samples: samples.len(),
+            mean_ms: samples.iter().sum::<f64>() / samples.len() as f64,
+            p50_ms: percentile_ms(samples, 50.0),
+            p95_ms: percentile_ms(samples, 95.0),
+            max_ms: percentile_ms(samples, 100.0),
+        }
+    }
+}
+
+/// Timer tiga tahap saran Gemini untuk render berurutan, supaya
+/// bottleneck Colab berikutnya terukur jujur per tahap, bukan satu
+/// angka dinding yang menyembunyikan siapa menunggu siapa.
+#[derive(Clone, Debug, Default)]
+pub struct GpuSequenceStats {
+    pub frames: usize,
+    /// Jumlah tahap CPU record (bangun + upload + rekam pass).
+    pub cpu_record_ms: f64,
+    /// Jumlah tahap tunggu GPU + readback (drain ring).
+    pub gpu_wait_ms: f64,
+    /// Jumlah tahap encode/post di CPU (callback pemanggil, mis.
+    /// kirim frame ke pipe ffmpeg/NVENC). Nol bila pemanggil tidak
+    /// mengukurnya.
+    pub encode_ms: f64,
+    /// Waktu dinding total urutan.
+    pub wall_ms: f64,
+    /// `create_buffer` sungguhan di pool persisten selama urutan
+    /// (putaran kedua Gemini; idealnya jauh di bawah jumlah frame).
+    pub buffer_creations: u64,
+    /// Upload tekstur sungguhan vs hit texture cache selama urutan.
+    pub texture_uploads: u64,
+    pub texture_hits: u64,
+    /// `create_texture` render target sungguhan di pool per slot
+    /// selama urutan (putaran ketiga Gemini; idealnya 4-5 per
+    /// slot, bukan 4-5 per frame).
+    pub render_target_creations: u64,
+    /// `create_bind_group` sungguhan selama urutan: main/shadow/
+    /// post dari cache per slot generation + img dari
+    /// TextureCache dua fase (sekali per upload tekstur).
+    pub bind_group_creations: u64,
+    /// Alokasi vs pakai ulang FrameBufferPool selama urutan
+    /// (putaran keempat Gemini; idealnya alokasi << frame).
+    pub frame_buffer_allocations: u64,
+    pub frame_buffer_reuses: u64,
+    /// Pemecahan gpu_wait (Gemini putaran kelima): menunggu
+    /// GPU/map vs memcpy strip padding di CPU.
+    pub poll_wait_ms: f64,
+    pub strip_padding_ms: f64,
+    /// Rasio TextureCache selama urutan: eviction sungguhan dan
+    /// temporary capacity bump (working set frame > max_entries).
+    pub texture_evictions: u64,
+    pub texture_capacity_bumps: u64,
+    /// Ukuran frame urutan ini (dasar MB/s readback).
+    pub width: u32,
+    pub height: u32,
+    /// Environment run ini, agar satu output Colab cukup dibaca
+    /// tanpa menebak adapter/driver (Gemini putaran kelima).
+    pub adapter_name: String,
+    pub adapter_backend: String,
+    pub adapter_device_type: String,
+    pub adapter_driver: String,
+    pub adapter_software: bool,
+    /// Flag ffmpeg aktual bila pemanggil memakainya (diisi dari
+    /// env VOX_FFMPEG_FLAGS oleh pipeline; contoh showcase/bench
+    /// tidak memakai ffmpeg dan mencetaknya apa adanya).
+    pub ffmpeg_flags: Option<String>,
+    /// Sampel per frame per tahap (urutan frame) untuk
+    /// persentil steady-state + cold start terpisah.
+    pub cpu_record_samples_ms: Vec<f64>,
+    pub gpu_wait_samples_ms: Vec<f64>,
+    pub poll_wait_samples_ms: Vec<f64>,
+    pub strip_padding_samples_ms: Vec<f64>,
+    pub encode_samples_ms: Vec<f64>,
+}
+
+impl GpuSequenceStats {
+    pub fn ms_per_frame(&self) -> f64 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            self.wall_ms / self.frames as f64
+        }
+    }
+
+    /// Throughput dinding urutan penuh (frame/detik).
+    pub fn fps(&self) -> f64 {
+        if self.wall_ms <= 0.0 {
+            0.0
+        } else {
+            self.frames as f64 / (self.wall_ms / 1000.0)
+        }
+    }
+
+    /// Byte piksel rapat per frame (width*height*4).
+    pub fn readback_bytes_per_frame(&self) -> u64 {
+        self.width as u64 * self.height as u64 * 4
+    }
+
+    /// Throughput readback dinding dalam MB/detik desimal
+    /// (1 MB = 1.000.000 byte), frame penuh termasuk cold start.
+    pub fn readback_mb_per_s(&self) -> f64 {
+        if self.wall_ms <= 0.0 {
+            0.0
+        } else {
+            self.frames as f64 * self.readback_bytes_per_frame() as f64
+                / (self.wall_ms / 1000.0)
+                / 1_000_000.0
+        }
+    }
+
+    /// Jumlah frame cold start yang dibuang dari steady-state:
+    /// 5 frame pertama, tapi sisakan minimal 1 frame steady.
+    pub fn cold_start_frames(&self) -> usize {
+        COLD_START_FRAMES.min(self.frames.saturating_sub(1))
+    }
+
+    fn steady<'a>(&self, samples: &'a [f64]) -> &'a [f64] {
+        let cold = self.cold_start_frames().min(samples.len());
+        &samples[cold..]
+    }
+
+    fn cold<'a>(&self, samples: &'a [f64]) -> &'a [f64] {
+        let cold = self.cold_start_frames().min(samples.len());
+        &samples[..cold]
+    }
+
+    pub fn cpu_record_stage(&self) -> StageStats {
+        StageStats::from_samples(self.steady(&self.cpu_record_samples_ms))
+    }
+    pub fn gpu_wait_stage(&self) -> StageStats {
+        StageStats::from_samples(self.steady(&self.gpu_wait_samples_ms))
+    }
+    pub fn poll_wait_stage(&self) -> StageStats {
+        StageStats::from_samples(self.steady(&self.poll_wait_samples_ms))
+    }
+    pub fn strip_padding_stage(&self) -> StageStats {
+        StageStats::from_samples(self.steady(&self.strip_padding_samples_ms))
+    }
+    pub fn encode_stage(&self) -> StageStats {
+        StageStats::from_samples(self.steady(&self.encode_samples_ms))
+    }
+
+    /// (cpu_record, gpu_wait, encode) jumlah cold start terpisah.
+    pub fn cold_start_totals_ms(&self) -> (f64, f64, f64) {
+        (
+            self.cold(&self.cpu_record_samples_ms).iter().sum(),
+            self.cold(&self.gpu_wait_samples_ms).iter().sum(),
+            self.cold(&self.encode_samples_ms).iter().sum(),
+        )
+    }
+
+    /// (rasio upload, rasio hit) atas upload+hit; (0,0) bila
+    /// tidak ada akses tekstur gambar.
+    pub fn texture_upload_hit_ratios(&self) -> (f64, f64) {
+        let total = self.texture_uploads + self.texture_hits;
+        if total == 0 {
+            (0.0, 0.0)
+        } else {
+            (
+                self.texture_uploads as f64 / total as f64,
+                self.texture_hits as f64 / total as f64,
+            )
+        }
+    }
+
+    /// Eviction per upload (0 bila tidak ada upload).
+    pub fn texture_eviction_ratio(&self) -> f64 {
+        if self.texture_uploads == 0 {
+            0.0
+        } else {
+            self.texture_evictions as f64 / self.texture_uploads as f64
+        }
+    }
+}
+
+fn fmt_stage(name: &str, st: StageStats) -> String {
+    format!(
+        "{name} steady n={} mean {:.2} p50 {:.2} p95 {:.2} max {:.2} ms",
+        st.samples, st.mean_ms, st.p50_ms, st.p95_ms, st.max_ms
+    )
+}
+
+impl std::fmt::Display for GpuSequenceStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.frames.max(1) as f64;
+        let (up_ratio, hit_ratio) = self.texture_upload_hit_ratios();
+        let (cold_cpu, cold_gpu, cold_enc) = self.cold_start_totals_ms();
+        write!(
+            f,
+            "{} frame {}x{} | dinding {:.1} ms ({:.2} ms/frame, {:.1} fps) | readback {:.1} MB/s ({} byte/frame) | cpu_record {:.1} ms ({:.2}/frame) | gpu_wait {:.1} ms ({:.2}/frame) = poll_wait {:.1} + strip_padding_memcpy {:.1} | encode {:.1} ms ({:.2}/frame) | {} | {} | {} | {} | {} | cold_start {} frame terpisah: cpu_record {:.1} gpu_wait {:.1} encode {:.1} ms | buffer dibuat {} | tekstur upload {} ({:.1}%) hit {} ({:.1}%) evict {} (rasio {:.2}/upload) capacity_bump {} | render target dibuat {} | bind group dibuat {} | frame buffer alokasi {} pakai ulang {} | env adapter {} backend {} tipe {} driver {} software={} ffmpeg_flags {}",
+            self.frames,
+            self.width,
+            self.height,
+            self.wall_ms,
+            self.ms_per_frame(),
+            self.fps(),
+            self.readback_mb_per_s(),
+            self.readback_bytes_per_frame(),
+            self.cpu_record_ms,
+            self.cpu_record_ms / n,
+            self.gpu_wait_ms,
+            self.gpu_wait_ms / n,
+            self.poll_wait_ms,
+            self.strip_padding_ms,
+            self.encode_ms,
+            self.encode_ms / n,
+            fmt_stage("cpu_record", self.cpu_record_stage()),
+            fmt_stage("gpu_wait", self.gpu_wait_stage()),
+            fmt_stage("poll_wait", self.poll_wait_stage()),
+            fmt_stage("strip_padding_memcpy", self.strip_padding_stage()),
+            fmt_stage("encode", self.encode_stage()),
+            self.cold_start_frames(),
+            cold_cpu,
+            cold_gpu,
+            cold_enc,
+            self.buffer_creations,
+            self.texture_uploads,
+            up_ratio * 100.0,
+            self.texture_hits,
+            hit_ratio * 100.0,
+            self.texture_evictions,
+            self.texture_eviction_ratio(),
+            self.texture_capacity_bumps,
+            self.render_target_creations,
+            self.bind_group_creations,
+            self.frame_buffer_allocations,
+            self.frame_buffer_reuses,
+            if self.adapter_name.is_empty() { "-" } else { &self.adapter_name },
+            if self.adapter_backend.is_empty() { "-" } else { &self.adapter_backend },
+            if self.adapter_device_type.is_empty() { "-" } else { &self.adapter_device_type },
+            if self.adapter_driver.is_empty() { "-" } else { &self.adapter_driver },
+            self.adapter_software,
+            self.ffmpeg_flags.as_deref().unwrap_or("tidak dipakai/tidak dicatat"),
+        )
+    }
+}
+
+/// Satu frame masukan untuk `render_sequence`.
+pub struct GpuFrameInput<'a> {
+    pub scene: &'a Scene3D,
+    pub objects: &'a [StyledObject3D<'a>],
+    pub quality: &'a Quality3D,
+}
+
+/// Frame yang sudah direkam ke encoder, belum submit/readback.
+/// `out_tex` meminjam render target pool slot (putaran ketiga
+/// Gemini): target tidak lagi dimiliki frame, melainkan pool
+/// per slot yang memakainya ulang frame berikutnya di slot itu.
+struct EncodedFrame<'a> {
+    encoder: wgpu::CommandEncoder,
+    out_tex: &'a wgpu::Texture,
+    triangles: usize,
+    draw_calls: usize,
+    cpu_record_ms: f64,
+    /// Bind group img yang dibuat frame ini (Fase 1 ensure;
+    /// nol pada hit cache).
+    img_bind_creations: u64,
 }
 
 /// Daftar cakupan fitur GPU v0.8 — satu per satu, untuk laporan
@@ -84,6 +390,8 @@ pub fn gpu_feature_coverage() -> &'static [(&'static str, bool)] {
         ("tekstur gambar + mip chain", true),
         ("tekstur prosedural Checker/Brick/Stripes/Noise", true),
         ("billboard SoftDisc / partikel VFX", true),
+        ("ground checker halus + fade fog (Gemini)", true),
+        ("contact shadow falloff kuadratik (Gemini)", true),
         ("material specular Blinn-Phong", true),
         ("smooth shading per-vertex", true),
         ("PBR roughness/metalness GGX+Fresnel+hemisferik", true),
@@ -98,6 +406,8 @@ pub fn gpu_feature_coverage() -> &'static [(&'static str, bool)] {
         ("FXAA-lite", true),
         ("SSAA downscale", true),
         ("transparansi premultiplied terurut", true),
+        ("alpha tekstur decal teks/logo permukaan", true),
+        ("mesh kain dua sisi ber-UV (cloth)", true),
     ]
 }
 
@@ -129,6 +439,8 @@ fn tex_kind(t: Texture3D) -> f32 {
         Texture3D::Stripes => 3.0,
         Texture3D::Noise => 4.0,
         Texture3D::SoftDisc => 5.0,
+        Texture3D::GroundChecker => 6.0,
+        Texture3D::ContactShadow => 7.0,
     }
 }
 
@@ -153,7 +465,15 @@ fn build_scene(scene: &Scene3D, objects: &[StyledObject3D], quality: &Quality3D)
             let d = (c - cam.position).length();
             let alpha = so.object.tint.alpha()
                 * so.object.mesh.face_colors.iter().map(|c| c.alpha()).fold(1.0f32, f32::min);
-            (alpha < 0.999, d, i)
+            // Decal ber-alpha (teks/logo permukaan v0.9): jalur
+            // transparan agar blend per piksel dan tidak melempar
+            // bayangan kotak penuh, sama seperti CPU.
+            let tex_alpha = !clay
+                && (so.texture.map(|t| t.has_alpha()).unwrap_or(false)
+                    || so.texture_image
+                        .map(|pm| pm.data().chunks_exact(4).any(|px| px[3] < 255))
+                        .unwrap_or(false));
+            (alpha < 0.999 || tex_alpha, d, i)
         })
         .collect();
     order.sort_by(|a, b| {
@@ -503,6 +823,10 @@ fn pattern(kind: f32, uv: vec2<f32>) -> f32 {
     if (k == 3) { // Stripes
         if (fract(uv.x) < 0.5) { return 1.0; } return 0.78;
     }
+    if (k == 6) { // GroundChecker: sel gelap 0,92 (8%, Gemini)
+        let s = i32(floor(uv.x)) + i32(floor(uv.y));
+        if ((s & 1) == 0) { return 1.0; } return 0.92;
+    }
     if (k == 4) { // Noise
         return 0.82 + 0.30 * hash_cell(i32(floor(uv.x)), i32(floor(uv.y)), 13);
     }
@@ -510,6 +834,7 @@ fn pattern(kind: f32, uv: vec2<f32>) -> f32 {
 }
 fn pattern_uv(kind: f32, scale: f32, world: vec3<f32>, local: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
     if (i32(kind + 0.5) == 5) { return local.xy; } // SoftDisc
+    if (i32(kind + 0.5) == 7) { return local.xz; } // ContactShadow
     var uv: vec2<f32>;
     let an = abs(n);
     if (an.x >= an.y && an.x >= an.z) { uv = vec2<f32>(world.z, world.y); }
@@ -630,17 +955,23 @@ fn fs_main(in: VsOut) -> FsOut {
             * in.mat0.y * (1.0 - emissive);
         rgb = rgb + lc * spec;
     }
-    // Tekstur gambar (UV OBJ v bawah=0 -> gambar atas=0)
+    // Tekstur gambar (UV OBJ v bawah=0 -> gambar atas=0).
+    // Alpha tekstur dihormati (decal teks/logo v0.9): RGB tekstur
+    // premultiplied di-unpremultiply agar tepi glyph tidak
+    // menghitam, alpha mengalikan alpha muka.
     if (in.mat2.y > 0.5) {
         let img = textureSample(img_tex, img_samp, vec2<f32>(in.uv.x, 1.0 - in.uv.y));
-        rgb = rgb * img.rgb;
+        rgb = rgb * clamp(img.rgb / max(img.a, 0.004), vec3<f32>(0.0), vec3<f32>(1.0));
+        alpha = alpha * img.a;
     }
     // Fog jarak pandang
+    var fog_t = 0.0;
     if (u.light_color.w > 0.5) {
         let dist = length(u.cam_pos.xyz - in.world);
         var ft = clamp((dist - u.fog_color.w)
             / max(u.fog_end.x - u.fog_color.w, 1e-4), 0.0, 1.0);
         ft = ft * ft * (3.0 - 2.0 * ft);
+        fog_t = ft;
         rgb = rgb + (u.fog_color.rgb - rgb) * ft;
     }
     // Pola prosedural / SoftDisc
@@ -652,9 +983,15 @@ fn fs_main(in: VsOut) -> FsOut {
             if (r2 >= 1.0) { discard; }
             let aa = 1.0 - r2;
             alpha = alpha * (aa * aa * (3.0 - 2.0 * aa));
+        } else if (kind == 7) {
+            // ContactShadow: falloff kuadratik Gemini, sama CPU.
+            let t = clamp(1.0 - (puv.x * puv.x + puv.y * puv.y), 0.0, 1.0);
+            alpha = alpha * t * t * clamp(in.mat1.y, 0.0, 1.0);
         } else {
             let m0 = pattern(in.mat0.w, puv);
-            let m = 1.0 - (1.0 - m0) * clamp(in.mat1.y, 0.0, 1.0);
+            // GroundChecker memudar mengikuti fog (Gemini).
+            let fade = select(1.0, 1.0 - fog_t, kind == 6);
+            let m = 1.0 - (1.0 - m0) * clamp(in.mat1.y, 0.0, 1.0) * fade;
             rgb = rgb * m;
         }
     }
@@ -771,6 +1108,58 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
 
 /// Renderer GPU headless: device/queue/pipeline dibuat sekali,
 /// `render` per frame. Aman dipakai berulang untuk video.
+/// Pool buffer persisten satu slot in-flight (desain Gemini
+/// putaran kedua): vertex/uniform/post/wire tidak dibuat ulang
+/// tiap frame, dan satu slot tidak pernah ditimpa selagi GPU
+/// masih membaca frame sebelumnya di slot yang sama — jalur
+/// pipelined men-drain slot dulu, jalur sinkron sudah poll.
+struct FrameCache {
+    vertex: crate::gpu_cache::gpu::PersistentBufferPool,
+    uniform: crate::gpu_cache::gpu::PersistentBufferPool,
+    post_uniform: crate::gpu_cache::gpu::PersistentBufferPool,
+    wire: crate::gpu_cache::gpu::PersistentBufferPool,
+    /// Pool render target slot ini (desain Gemini putaran ketiga).
+    targets: crate::render_targets::gpu::RenderTargetPool,
+    /// Bind group cache per slot generation (Gemini putaran
+    /// ketiga): hanya dipakai ulang bila identitas buffer dan
+    /// target yang diikat belum berubah. Kunci main =
+    /// (generasi uniform, generasi target, sisi shadow),
+    /// shadow = generasi uniform, post = (generasi post-uniform,
+    /// generasi target).
+    main_bind: Option<((u64, u64, Option<u32>), wgpu::BindGroup)>,
+    shadow_bind: Option<(u64, wgpu::BindGroup)>,
+    post_bind: Option<((u64, u64), wgpu::BindGroup)>,
+    /// `create_bind_group` main/shadow/post sungguhan di slot ini.
+    bind_creations: u64,
+}
+
+impl FrameCache {
+    fn new() -> Self {
+        use crate::gpu_cache::gpu::PersistentBufferPool;
+        Self {
+            vertex: PersistentBufferPool::new("vox vertices (pool)", wgpu::BufferUsages::VERTEX),
+            uniform: PersistentBufferPool::new("vox uniforms (pool)", wgpu::BufferUsages::UNIFORM),
+            post_uniform: PersistentBufferPool::new(
+                "vox post uniforms (pool)",
+                wgpu::BufferUsages::UNIFORM,
+            ),
+            wire: PersistentBufferPool::new("vox wire lines (pool)", wgpu::BufferUsages::VERTEX),
+            targets: crate::render_targets::gpu::RenderTargetPool::new(),
+            main_bind: None,
+            shadow_bind: None,
+            post_bind: None,
+            bind_creations: 0,
+        }
+    }
+
+    fn creations(&self) -> u64 {
+        self.vertex.creations
+            + self.uniform.creations
+            + self.post_uniform.creations
+            + self.wire.creations
+    }
+}
+
 pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -783,13 +1172,30 @@ pub struct GpuRenderer {
     pipeline_shadow: wgpu::RenderPipeline,
     pipeline_post: wgpu::RenderPipeline,
     bind_layout_main: wgpu::BindGroupLayout,
-    bind_layout_img: wgpu::BindGroupLayout,
     bind_layout_post: wgpu::BindGroupLayout,
-    sampler_img: wgpu::Sampler,
     sampler_shadow: wgpu::Sampler,
     sampler_post: wgpu::Sampler,
+    // Disimpan agar tekstur dummy tetap hidup selama view/bind
+    // group-nya dipakai (wgpu handle memang refcount, tapi
+    // kepemilikan eksplisit lebih jelas).
+    #[allow(dead_code)]
     dummy_texture_view: wgpu::TextureView,
+    #[allow(dead_code)]
     dummy_shadow: wgpu::Texture,
+    dummy_shadow_view: wgpu::TextureView,
+    /// Bind group img dummy konstan (view+sampler tidak pernah
+    /// berubah): dibuat sekali, bukan per frame.
+    dummy_img_bind: wgpu::BindGroup,
+    /// Slot cache jalur sinkron `render` (aman ditimpa: poll tiap
+    /// frame). Jalur pipelined punya slotnya sendiri per in-flight.
+    sync_cache: std::cell::RefCell<FrameCache>,
+    /// Pool buffer frame jalur sinkron (Gemini putaran keempat):
+    /// `render` mengambil buffer dari sini, pemanggil
+    /// mengembalikannya lewat `recycle_frame` sesudah encode.
+    sync_frame_pool: std::cell::RefCell<Option<crate::gpu_cache::FrameBufferPool>>,
+    /// Texture cache LRU bersama (isi tidak pernah ditimpa).
+    texture_cache: std::cell::RefCell<crate::gpu_cache::gpu::TextureCache>,
+    frame_counter: std::cell::Cell<u64>,
 }
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -1101,6 +1507,9 @@ impl GpuRenderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
+            // Anisotropy untuk teks permukaan sudut miring (v0.9);
+            // CPU hanya mip isotropik, batas dicatat di surface_text.
+            anisotropy_clamp: 8,
             ..Default::default()
         });
         let sampler_shadow = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1154,7 +1563,35 @@ impl GpuRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
-        
+        let dummy_shadow_view = dummy_shadow.create_view(&Default::default());
+        let dummy_img_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vox img dummy bind"),
+            layout: &bind_layout_img,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&dummy_texture_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler_img),
+                },
+            ],
+        });
+
+        // TextureCache dua fase (Gemini putaran keempat): layout+
+        // sampler img disimpan di cache agar Fase 1 ensure bisa
+        // membuat bind group sekali per upload. Arc karena handle
+        // wgpu 22 tidak Clone.
+        let bind_layout_img = std::sync::Arc::new(bind_layout_img);
+        let sampler_img = std::sync::Arc::new(sampler_img);
+        let texture_cache = std::cell::RefCell::new(
+            crate::gpu_cache::gpu::TextureCache::with_bind_resources(
+                64,
+                bind_layout_img.clone(),
+                sampler_img.clone(),
+            ),
+        );
 
         Ok(Self {
             device,
@@ -1168,13 +1605,17 @@ impl GpuRenderer {
             pipeline_shadow,
             pipeline_post,
             bind_layout_main,
-            bind_layout_img,
             bind_layout_post,
-            sampler_img,
             sampler_shadow,
             sampler_post,
             dummy_texture_view,
             dummy_shadow,
+            dummy_shadow_view,
+            dummy_img_bind,
+            sync_cache: std::cell::RefCell::new(FrameCache::new()),
+            sync_frame_pool: std::cell::RefCell::new(None),
+            texture_cache,
+            frame_counter: std::cell::Cell::new(0),
         })
     }
 
@@ -1182,57 +1623,24 @@ impl GpuRenderer {
         &self.adapter
     }
 
-    fn upload_texture(&self, levels: &[Pixmap]) -> wgpu::TextureView {
-        let base = &levels[0];
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vox image texture"),
-            size: wgpu::Extent3d {
-                width: base.width().max(1),
-                height: base.height().max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: levels.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        for (level, pm) in levels.iter().enumerate() {
-            self.queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pm.data(),
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(pm.width() * 4),
-                    rows_per_image: Some(pm.height()),
-                },
-                wgpu::Extent3d {
-                    width: pm.width().max(1),
-                    height: pm.height().max(1),
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        texture.create_view(&Default::default())
-    }
-
-    /// Render satu frame penuh di GPU (termasuk shadow + post
-    /// outline/FXAA/SSAA), baca balik jadi `Pixmap` premultiplied
-    /// seukuran `width × height` — bentuk hasil sama dengan CPU.
-    pub fn render(
+    /// Rekam satu frame penuh ke command encoder (shadow + scene +
+    /// post outline/FXAA/SSAA) TANPA submit dan TANPA readback.
+    /// Inilah tahap `cpu_record` pada timer tiga tahap saran Gemini:
+    /// bangun geometri, upload buffer/tekstur, rekam pass. Hasilnya
+    /// tekstur akhir seukuran `width × height` siap di-copy ke
+    /// staging ring buffer oleh jalur pipelined, atau dibaca sinkron
+    /// oleh `render` lama.
+    fn encode_frame<'c>(
         &self,
+        cache: &'c mut FrameCache,
+        frame_id: u64,
+        protect_frames: u64,
         scene: &Scene3D,
         objects: &[StyledObject3D],
         quality: &Quality3D,
         width: u32,
         height: u32,
-    ) -> Result<GpuFrame, String> {
+    ) -> EncodedFrame<'c> {
         let started = Instant::now();
         let (width, height) = (width.max(1), height.max(1));
         let ssaa = scene.ssaa.clamp(1, 4);
@@ -1241,6 +1649,7 @@ impl GpuRenderer {
 
         // Shadow-map GPU (hanya opak melempar bayangan, sama CPU).
         let shadow_cfg = quality.shadows.as_ref();
+        let shadow_size = shadow_cfg.map(|cfg| cfg.size.clamp(128, 2048));
         let shadow_vp_bias = shadow_cfg.map(|cfg| shadow_view_proj(scene, cfg));
         let uniform = uniform_data(
             scene,
@@ -1248,150 +1657,159 @@ impl GpuRenderer {
             rw as f32 / rh as f32,
             shadow_cfg.zip(shadow_vp_bias).map(|(c, (m, b))| (c, m, b)),
         );
-        let uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vox uniforms"),
-            size: (uniform.len() * 4) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&uniform_buf, 0, bytemuck::cast_slice(&uniform));
 
-        let vertex_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vox vertices"),
-            size: (built.vertices.len().max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        if !built.vertices.is_empty() {
-            self.queue
-                .write_buffer(&vertex_buf, 0, bytemuck::cast_slice(&built.vertices));
-        }
+        // Pisah field cache agar pool target, pool buffer, dan
+        // bind group cache bisa dipinjam bersamaan (disjoint).
+        let FrameCache {
+            vertex,
+            uniform: uniform_pool,
+            post_uniform: post_pool,
+            wire,
+            targets: target_pool,
+            main_bind: main_bind_cache,
+            shadow_bind: shadow_bind_cache,
+            post_bind: post_bind_cache,
+            bind_creations,
+        } = cache;
 
-        let shadow_view = if let Some(cfg) = shadow_cfg {
-            let size = cfg.size.clamp(128, 2048);
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("vox shadow map"),
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            tex.create_view(&Default::default())
+        // Render target pool per slot (Gemini putaran ketiga):
+        // shadow/color/depth/depth-packed/out dipakai ulang
+        // selama ukuran sama; semua di-clear di awal pass-nya.
+        let targets = target_pool.get_or_create(
+            &self.device,
+            crate::render_targets::TargetSize {
+                render_width: rw,
+                render_height: rh,
+                out_width: width,
+                out_height: height,
+                shadow: shadow_size,
+            },
+        );
+        let target_gen = targets.generation;
+        let shadow_view: &wgpu::TextureView = match &targets.shadow {
+            Some((_, view)) => view,
+            None => &self.dummy_shadow_view,
+        };
+        let color_view = &targets.color_view;
+        let depth_view = &targets.depth_view;
+        let depth_packed_view = &targets.depth_packed_view;
+        let out_view = &targets.out_view;
+        let out_tex = &targets.out;
+
+        // Buffer persisten per slot (Gemini putaran kedua):
+        // create_buffer hanya bila kapasitas pool kurang.
+        let (uniform_buf, uniform_gen) = uniform_pool.write(
+            &self.device,
+            &self.queue,
+            bytemuck::cast_slice(&uniform),
+        );
+        let vertex_bytes: &[u8] = if built.vertices.is_empty() {
+            &[0, 0, 0, 0]
         } else {
-            self.dummy_shadow.create_view(&Default::default())
+            bytemuck::cast_slice(&built.vertices)
+        };
+        let (vertex_buf, _) = vertex.write(&self.device, &self.queue, vertex_bytes);
+        // Garis wire disiapkan sebelum pass agar pool-nya tidak
+        // dipinjam di tengah render pass.
+        let wire_lines = if quality.pass == RenderPass3D::Wire {
+            wire_lines(&built)
+        } else {
+            Vec::new()
+        };
+        let wire_buf = if wire_lines.is_empty() {
+            None
+        } else {
+            Some(
+                wire.write(
+                    &self.device,
+                    &self.queue,
+                    bytemuck::cast_slice(&wire_lines),
+                )
+                .0,
+            )
         };
 
-        let main_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vox main bind"),
-            layout: &self.bind_layout_main,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_shadow),
-                },
-            ],
-        });
-        // Bind group pass shadow: tekstur shadow tidak boleh sekaligus
-        // dibaca (RESOURCE) dan ditulis (DEPTH_STENCIL_WRITE) dalam
-        // satu pass, jadi pass shadow membaca dummy.
-        let shadow_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vox shadow bind"),
-            layout: &self.bind_layout_main,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(
-                        &self.dummy_shadow.create_view(&Default::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_shadow),
-                },
-            ],
-        });
-        let img_binds: Vec<wgpu::BindGroup> = built
-            .textures
-            .iter()
-            .map(|levels| {
-                let view = self.upload_texture(levels);
+        // Bind group cache per slot generation (Gemini putaran
+        // ketiga): dipakai ulang hanya bila buffer/target yang
+        // diikat identitasnya belum berubah.
+        let main_key = (uniform_gen, target_gen, shadow_size);
+        if main_bind_cache.as_ref().map(|(k, _)| *k) != Some(main_key) {
+            *main_bind_cache = Some((
+                main_key,
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("vox img bind"),
-                    layout: &self.bind_layout_img,
+                    label: Some("vox main bind"),
+                    layout: &self.bind_layout_main,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
+                            resource: uniform_buf.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler_img),
+                            resource: wgpu::BindingResource::TextureView(shadow_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler_shadow),
                         },
                     ],
-                })
+                }),
+            ));
+            *bind_creations += 1;
+        }
+        let main_bind = &main_bind_cache.as_ref().expect("main bind ada").1;
+        // Bind group pass shadow: tekstur shadow tidak boleh sekaligus
+        // dibaca (RESOURCE) dan ditulis (DEPTH_STENCIL_WRITE) dalam
+        // satu pass, jadi pass shadow membaca dummy.
+        if shadow_bind_cache.as_ref().map(|(k, _)| *k) != Some(uniform_gen) {
+            *shadow_bind_cache = Some((
+                uniform_gen,
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vox shadow bind"),
+                    layout: &self.bind_layout_main,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.dummy_shadow_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler_shadow),
+                        },
+                    ],
+                }),
+            ));
+            *bind_creations += 1;
+        }
+        let shadow_bind = &shadow_bind_cache.as_ref().expect("shadow bind ada").1;
+        // TextureCache dua fase (Gemini putaran keempat). Fase 1
+        // ensure (&mut, sebelum pass): upload + bind group sekali
+        // per tekstur unik, eviction aman jendela in-flight +
+        // used_this_frame. Fase 2 get_bind_group (&self) dipinjam
+        // immutable di dalam pass scene di bawah.
+        let img_bind_before = self.texture_cache.borrow().bind_creations;
+        let img_keys: Vec<u64> = built
+            .textures
+            .iter()
+            .map(|levels| {
+                self.texture_cache.borrow_mut().ensure(
+                    &self.device,
+                    &self.queue,
+                    levels,
+                    frame_id,
+                    protect_frames,
+                )
             })
             .collect();
-        let dummy_img_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vox img dummy bind"),
-            layout: &self.bind_layout_img,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.dummy_texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_img),
-                },
-            ],
-        });
-
-        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vox color"),
-            size: wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let color_view = color_tex.create_view(&Default::default());
-        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vox depth"),
-            size: wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let depth_view = depth_tex.create_view(&Default::default());
-        // Attachment warna kedua: depth terpaket 24-bit untuk outline
-        // post (pengganti sampling depth texture, portabel ke GLSL).
-        let depth_packed_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vox depth packed"),
-            size: wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let depth_packed_view = depth_packed_tex.create_view(&Default::default());
+        let img_bind_creations =
+            self.texture_cache.borrow().bind_creations - img_bind_before;
+        let dummy_img_bind = &self.dummy_img_bind;
 
         let mut encoder = self
             .device
@@ -1404,7 +1822,7 @@ impl GpuRenderer {
                 label: Some("vox shadow pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &shadow_view,
+                    view: shadow_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1415,8 +1833,8 @@ impl GpuRenderer {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pipeline_shadow);
-            pass.set_bind_group(0, &shadow_bind, &[]);
-            pass.set_bind_group(1, &dummy_img_bind, &[]);
+            pass.set_bind_group(0, shadow_bind, &[]);
+            pass.set_bind_group(1, dummy_img_bind, &[]);
             pass.set_vertex_buffer(0, vertex_buf.slice(..));
             for range in built.ranges.iter().filter(|r| !r.transparent) {
                 pass.draw(range.start..range.start + range.count, 0..1);
@@ -1436,11 +1854,18 @@ impl GpuRenderer {
                 },
                 None => wgpu::Color::TRANSPARENT,
             };
+            // Fase 2: pinjam cache immutable selama pass; bind
+            // group img dari entri cache (dummy bila tidak ada).
+            let texture_cache = self.texture_cache.borrow();
+            let img_binds: Vec<Option<&wgpu::BindGroup>> = img_keys
+                .iter()
+                .map(|k| texture_cache.get_bind_group(*k))
+                .collect();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("vox scene pass"),
                 color_attachments: &[
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &color_view,
+                        view: color_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(clear),
@@ -1448,7 +1873,7 @@ impl GpuRenderer {
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &depth_packed_view,
+                        view: depth_packed_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             // Putih = depth terpaket 1.0 (terjauh).
@@ -1458,7 +1883,7 @@ impl GpuRenderer {
                     }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
+                    view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1468,7 +1893,7 @@ impl GpuRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_bind_group(0, &main_bind, &[]);
+            pass.set_bind_group(0, main_bind, &[]);
             pass.set_vertex_buffer(0, vertex_buf.slice(..));
             let cull = scene.cull_backfaces;
             for range in &built.ranges {
@@ -1481,7 +1906,10 @@ impl GpuRenderer {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(
                     1,
-                    range.texture.map(|i| &img_binds[i]).unwrap_or(&dummy_img_bind),
+                    range
+                        .texture
+                        .and_then(|i| img_binds[i])
+                        .unwrap_or(dummy_img_bind),
                     &[],
                 );
                 pass.draw(range.start..range.start + range.count, 0..1);
@@ -1491,12 +1919,12 @@ impl GpuRenderer {
             // aproksimasi depth LessEqual, sama semangat CPU).
             if quality.pass == RenderPass3D::Wire {
                 pass.set_pipeline(&self.pipeline_wire);
-                pass.set_bind_group(1, &dummy_img_bind, &[]);
+                pass.set_bind_group(1, dummy_img_bind, &[]);
                 // Garis dari segitiga yang sama: vertex buffer segitiga
                 // dibaca LineList (pasangan berurutan) tidak memberi
                 // semua tepi; bangun buffer garis terpisah di bawah.
                 // (Diisi oleh wire_buf bila ada.)
-                if let Some(wire) = &wire_buffer(self, &built) {
+                if let Some(wire) = &wire_buf {
                     pass.set_vertex_buffer(0, wire.slice(..));
                     pass.draw(0..(built.triangles as u32 * 6), 0..1);
                     draw_calls += 1;
@@ -1505,17 +1933,6 @@ impl GpuRenderer {
         }
 
         // Pass post: outline + FXAA + downscale SSAA ke ukuran akhir.
-        let out_tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vox out"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let out_view = out_tex.create_view(&Default::default());
         let post_uniform: [f32; 8] = [
             scene.outline.clamp(0.0, 1.0),
             if quality.fxaa { 1.0 } else { 0.0 },
@@ -1526,37 +1943,46 @@ impl GpuRenderer {
             width as f32,
             height as f32,
         ];
-        let post_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vox post uniforms"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&post_buf, 0, bytemuck::cast_slice(&post_uniform));
-        let post_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vox post bind"),
-            layout: &self.bind_layout_post,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: post_buf.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&depth_packed_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler_post),
-                },
-            ],
-        });
+        let (post_buf, post_gen) = post_pool.write(
+            &self.device,
+            &self.queue,
+            bytemuck::cast_slice(&post_uniform),
+        );
+        let post_key = (post_gen, target_gen);
+        if post_bind_cache.as_ref().map(|(k, _)| *k) != Some(post_key) {
+            *post_bind_cache = Some((
+                post_key,
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vox post bind"),
+                    layout: &self.bind_layout_post,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: post_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(color_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(depth_packed_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler_post),
+                        },
+                    ],
+                }),
+            ));
+            *bind_creations += 1;
+        }
+        let post_bind = &post_bind_cache.as_ref().expect("post bind ada").1;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("vox post pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &out_view,
+                    view: out_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -1568,10 +1994,52 @@ impl GpuRenderer {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pipeline_post);
-            pass.set_bind_group(0, &post_bind, &[]);
+            pass.set_bind_group(0, post_bind, &[]);
             pass.draw(0..3, 0..1);
             draw_calls += 1;
         }
+
+        EncodedFrame {
+            encoder,
+            out_tex,
+            triangles: built.triangles,
+            draw_calls,
+            cpu_record_ms: started.elapsed().as_secs_f64() * 1000.0,
+            img_bind_creations,
+        }
+    }
+
+    /// Render satu frame penuh di GPU (termasuk shadow + post
+    /// outline/FXAA/SSAA), baca balik jadi `Pixmap` premultiplied
+    /// seukuran `width × height` — bentuk hasil sama dengan CPU.
+    /// Jalur sinkron lama: submit lalu `poll(Wait)` frame yang sama.
+    /// Untuk video berurutan pakai `pipeline`/`render_sequence`
+    /// (readback ring Gemini) agar CPU/GPU tidak bergantian diam.
+    pub fn render(
+        &self,
+        scene: &Scene3D,
+        objects: &[StyledObject3D],
+        quality: &Quality3D,
+        width: u32,
+        height: u32,
+    ) -> Result<GpuFrame, String> {
+        let started = Instant::now();
+        let (width, height) = (width.max(1), height.max(1));
+        // Slot sinkron sendiri: pool target/buffer-nya aman
+        // dipakai ulang karena jalur ini poll tiap frame.
+        // Pinjaman cache ditahan sampai readback selesai karena
+        // out_tex kini milik pool slot itu.
+        let frame_id = self.frame_counter.get();
+        self.frame_counter.set(frame_id + 1);
+        let mut cache = self.sync_cache.borrow_mut();
+        let EncodedFrame {
+            mut encoder,
+            out_tex,
+            triangles,
+            draw_calls,
+            cpu_record_ms,
+            img_bind_creations: _,
+        } = self.encode_frame(&mut cache, frame_id, 1, scene, objects, quality, width, height);
 
         // Baca balik piksel (baris diratakan ke kelipatan 256).
         let bytes_per_row = (width * 4).div_ceil(256) * 256;
@@ -1583,7 +2051,7 @@ impl GpuRenderer {
         });
         encoder.copy_texture_to_buffer(
             wgpu::ImageCopyTexture {
-                texture: &out_tex,
+                texture: out_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1598,6 +2066,7 @@ impl GpuRenderer {
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
+        let wait_started = Instant::now();
         self.queue.submit(Some(encoder.finish()));
 
         let slice = read_buf.slice(..);
@@ -1609,33 +2078,336 @@ impl GpuRenderer {
         rx.recv()
             .map_err(|_| "readback GPU terputus".to_string())?
             .map_err(|e| format!("map readback gagal: {e:?}"))?;
-        let mut pixmap = Pixmap::new(width, height).ok_or("pixmap hasil tidak valid")?;
+        let poll_wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
+        let strip_started = Instant::now();
+        // Buffer frame dari pool reusable (Gemini putaran
+        // keempat), bukan alokasi Pixmap baru tiap frame.
+        let mut buf = {
+            let mut pool = self.sync_frame_pool.borrow_mut();
+            let frame_bytes = width as usize * height as usize * 4;
+            let pool = pool.get_or_insert_with(|| {
+                crate::gpu_cache::FrameBufferPool::new(frame_bytes, 4)
+            });
+            pool.resize_frame(frame_bytes);
+            pool.acquire()
+        };
         {
             let data = slice.get_mapped_range();
             for y in 0..height as usize {
                 let src = &data[y * bytes_per_row as usize..y * bytes_per_row as usize + width as usize * 4];
-                pixmap.data_mut()[y * width as usize * 4..(y + 1) * width as usize * 4]
+                buf[y * width as usize * 4..(y + 1) * width as usize * 4]
                     .copy_from_slice(src);
             }
         }
         read_buf.unmap();
+        let strip_padding_ms = strip_started.elapsed().as_secs_f64() * 1000.0;
+        let pixmap = Pixmap::from_vec(
+            buf,
+            crate::tiny_skia::IntSize::from_wh(width, height)
+                .ok_or("pixmap hasil tidak valid")?,
+        )
+        .ok_or("pixmap hasil tidak valid")?;
+        let gpu_wait_ms = wait_started.elapsed().as_secs_f64() * 1000.0;
 
         Ok(GpuFrame {
             pixmap,
             adapter: self.adapter.clone(),
-            triangles: built.triangles,
+            triangles,
             draw_calls,
             ms: started.elapsed().as_secs_f64() * 1000.0,
+            cpu_record_ms,
+            gpu_wait_ms,
+            poll_wait_ms,
+            strip_padding_ms,
         })
     }
 }
 
-/// Buffer garis tepi untuk pass Wire: 3 tepi per segitiga dari
-/// triangle soup yang sama (atribut vertex identik).
-fn wire_buffer(renderer: &GpuRenderer, built: &BuiltScene) -> Option<wgpu::Buffer> {
-    if built.triangles == 0 {
-        return None;
+impl GpuRenderer {
+    /// Kembalikan buffer frame jalur sinkron ke pool sesudah
+    /// encode selesai (Gemini putaran keempat), agar `render`
+    /// berikutnya memakainya ulang alih-alih mengalokasi
+    /// 8,3 MB baru di 1080x1920.
+    pub fn recycle_frame(&self, frame: GpuFrame) {
+        if let Some(pool) = self.sync_frame_pool.borrow_mut().as_mut() {
+            pool.release(frame.pixmap.take());
+        }
     }
+
+    /// (alokasi, pakai ulang) pool buffer frame sinkron.
+    pub fn frame_buffer_stats(&self) -> (u64, u64) {
+        self.sync_frame_pool
+            .borrow()
+            .as_ref()
+            .map(|p| (p.allocations, p.reuses))
+            .unwrap_or((0, 0))
+    }
+
+    /// Mulai jalur pipelined untuk render berurutan (video): frame
+    /// direkam dan disubmit tanpa menunggu readback-nya sendiri;
+    /// yang di-drain adalah frame tertua di ring Gemini
+    /// (`readback_ring::gpu::ReadbackRing`, triple-buffering
+    /// bawaan `in_flight = 3`). Hasil piksel identik jalur sinkron
+    /// `render` — yang berubah hanya kapan CPU menunggu.
+    pub fn pipeline(&self, width: u32, height: u32, in_flight: usize) -> GpuPipeline<'_> {
+        GpuPipeline::new(self, width, height, in_flight)
+    }
+
+    /// Render urutan frame lewat pipeline ring, memanggil `encode`
+    /// untuk tiap frame hasil (urutan asli terjaga) dan mengukur
+    /// tahap encode itu sebagai tahap ketiga timer Gemini.
+    pub fn render_sequence<E>(
+        &self,
+        inputs: &[GpuFrameInput],
+        width: u32,
+        height: u32,
+        in_flight: usize,
+        mut encode: E,
+    ) -> Result<GpuSequenceStats, String>
+    where
+        E: FnMut(usize, &Pixmap) -> Result<(), String>,
+    {
+        let mut pipe = self.pipeline(width, height, in_flight);
+        let mut index = 0usize;
+        for input in inputs {
+            if let Some(frame) = pipe.push(input.scene, input.objects, input.quality)? {
+                let t = Instant::now();
+                encode(index, &frame.pixmap)?;
+                let enc_ms = t.elapsed().as_secs_f64() * 1000.0;
+                pipe.stats.encode_ms += enc_ms;
+                pipe.stats.encode_samples_ms.push(enc_ms);
+                // Buffer frame kembali ke pool sesudah encode
+                // (Gemini putaran keempat).
+                pipe.recycle(frame);
+                index += 1;
+            }
+        }
+        let (rest, mut stats) = pipe.finish()?;
+        for frame in &rest {
+            let t = Instant::now();
+            encode(index, &frame.pixmap)?;
+            let enc_ms = t.elapsed().as_secs_f64() * 1000.0;
+            stats.encode_ms += enc_ms;
+            stats.encode_samples_ms.push(enc_ms);
+            index += 1;
+        }
+        Ok(stats)
+    }
+}
+
+/// Jalur readback pipelined: `push` per frame, frame hasil keluar
+/// tertunda `in_flight` frame, `finish` menguras sisanya.
+pub struct GpuPipeline<'r> {
+    renderer: &'r GpuRenderer,
+    ring: crate::readback_ring::gpu::ReadbackRing,
+    /// Satu FrameCache per slot ring (catatan Gemini: jangan
+    /// timpa buffer yang masih dibaca frame in-flight lain).
+    slots: Vec<FrameCache>,
+    in_flight: usize,
+    texture_uploads_start: u64,
+    texture_hits_start: u64,
+    texture_evictions_start: u64,
+    texture_capacity_bumps_start: u64,
+    width: u32,
+    height: u32,
+    next_id: u64,
+    /// (frame_id, triangles, draw_calls, cpu_record_ms, mulai push)
+    pending: std::collections::VecDeque<(u64, usize, usize, f64, Instant)>,
+    stats: GpuSequenceStats,
+    started: Instant,
+    scratch: Vec<u8>,
+    /// Pool buffer frame hasil (Gemini putaran keempat):
+    /// frame_from_scratch mengambil dari sini, `recycle`
+    /// mengembalikan sesudah encode.
+    frame_pool: crate::gpu_cache::FrameBufferPool,
+}
+
+impl<'r> GpuPipeline<'r> {
+    fn new(renderer: &'r GpuRenderer, width: u32, height: u32, in_flight: usize) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        let in_flight = in_flight.max(2);
+        let (uploads, hits, evictions, bumps) = {
+            let tc = renderer.texture_cache.borrow();
+            (tc.uploads, tc.hits, tc.evictions, tc.capacity_overflows)
+        };
+        Self {
+            ring: crate::readback_ring::gpu::ReadbackRing::new(
+                &renderer.device,
+                width,
+                height,
+                in_flight,
+            ),
+            slots: (0..in_flight).map(|_| FrameCache::new()).collect(),
+            in_flight,
+            texture_uploads_start: uploads,
+            texture_hits_start: hits,
+            texture_evictions_start: evictions,
+            texture_capacity_bumps_start: bumps,
+            renderer,
+            width,
+            height,
+            next_id: 0,
+            pending: std::collections::VecDeque::new(),
+            stats: GpuSequenceStats {
+                width,
+                height,
+                adapter_name: renderer.adapter.name.clone(),
+                adapter_backend: renderer.adapter.backend.clone(),
+                adapter_device_type: renderer.adapter.device_type.clone(),
+                adapter_driver: renderer.adapter.driver.clone(),
+                adapter_software: renderer.adapter.is_software(),
+                ffmpeg_flags: std::env::var("VOX_FFMPEG_FLAGS").ok(),
+                ..GpuSequenceStats::default()
+            },
+            started: Instant::now(),
+            scratch: Vec::new(),
+            frame_pool: crate::gpu_cache::FrameBufferPool::new(
+                width as usize * height as usize * 4,
+                4,
+            ),
+        }
+    }
+
+    fn frame_from_scratch(
+        &mut self,
+        meta: (u64, usize, usize, f64, Instant),
+        timing: crate::readback_ring::gpu::DrainTiming,
+    ) -> Result<GpuFrame, String> {
+        let mut buf = self.frame_pool.acquire();
+        buf.copy_from_slice(&self.scratch);
+        let pixmap = Pixmap::from_vec(
+            buf,
+            crate::tiny_skia::IntSize::from_wh(self.width, self.height)
+                .ok_or("pixmap hasil tidak valid")?,
+        )
+        .ok_or("pixmap hasil tidak valid")?;
+        Ok(GpuFrame {
+            pixmap,
+            adapter: self.renderer.adapter.clone(),
+            triangles: meta.1,
+            draw_calls: meta.2,
+            ms: meta.4.elapsed().as_secs_f64() * 1000.0,
+            cpu_record_ms: meta.3,
+            gpu_wait_ms: timing.total_ms(),
+            poll_wait_ms: timing.poll_wait_ms,
+            strip_padding_ms: timing.strip_padding_ms,
+        })
+    }
+
+    /// Kembalikan buffer frame ke pool sesudah encode selesai
+    /// (Gemini putaran keempat).
+    pub fn recycle(&mut self, frame: GpuFrame) {
+        self.frame_pool.release(frame.pixmap.take());
+    }
+
+    fn record_drain(&mut self, timing: crate::readback_ring::gpu::DrainTiming) {
+        self.stats.gpu_wait_ms += timing.total_ms();
+        self.stats.poll_wait_ms += timing.poll_wait_ms;
+        self.stats.strip_padding_ms += timing.strip_padding_ms;
+        self.stats.gpu_wait_samples_ms.push(timing.total_ms());
+        self.stats.poll_wait_samples_ms.push(timing.poll_wait_ms);
+        self.stats.strip_padding_samples_ms.push(timing.strip_padding_ms);
+    }
+
+    /// Rekam + submit satu frame; mengembalikan frame tertua yang
+    /// selesai di-drain dari ring, atau `None` selama ring belum
+    /// penuh. Urutan hasil sama dengan urutan push.
+    pub fn push(
+        &mut self,
+        scene: &Scene3D,
+        objects: &[StyledObject3D],
+        quality: &Quality3D,
+    ) -> Result<Option<GpuFrame>, String> {
+        let push_started = Instant::now();
+        let frame_id = self.next_id;
+
+        // Drain slot tertua DULU (gpu_wait): sesudah ini GPU pasti
+        // selesai membaca pool buffer slot tersebut, jadi aman
+        // ditimpa frame ini (catatan Gemini putaran kedua).
+        let drained = self
+            .ring
+            .drain_oldest(&self.renderer.device, &mut self.scratch)
+            .map_err(|e| e.to_string())?;
+        let drained_frame = match drained {
+            Some((old_id, timing)) => {
+                self.record_drain(timing);
+                let meta = self.pending.pop_front().expect("meta frame tertua ada");
+                debug_assert_eq!(meta.0, old_id);
+                Some(self.frame_from_scratch(meta, timing)?)
+            }
+            None => None,
+        };
+
+        let slot = (frame_id as usize) % self.in_flight;
+        let EncodedFrame {
+            mut encoder,
+            out_tex,
+            triangles,
+            draw_calls,
+            cpu_record_ms,
+            img_bind_creations,
+        } = self.renderer.encode_frame(
+            &mut self.slots[slot],
+            frame_id,
+            self.in_flight as u64,
+            scene,
+            objects,
+            quality,
+            self.width,
+            self.height,
+        );
+        self.stats.cpu_record_ms += cpu_record_ms;
+        self.stats.cpu_record_samples_ms.push(cpu_record_ms);
+        self.stats.bind_group_creations += img_bind_creations;
+        self.next_id += 1;
+        self.pending
+            .push_back((frame_id, triangles, draw_calls, cpu_record_ms, push_started));
+
+        let write_slot = self.ring.enqueue_copy(&mut encoder, out_tex, frame_id);
+        debug_assert_eq!(write_slot, slot);
+        self.renderer.queue.submit(Some(encoder.finish()));
+        self.ring.mark_submitted(write_slot);
+        self.stats.frames += 1;
+
+        Ok(drained_frame)
+    }
+
+    /// Kuras semua frame sisa di ring, urutan asli.
+    pub fn finish(mut self) -> Result<(Vec<GpuFrame>, GpuSequenceStats), String> {
+        let mut out = Vec::new();
+        loop {
+            let drained = self
+                .ring
+                .flush_next(&self.renderer.device, &mut self.scratch)
+                .map_err(|e| e.to_string())?;
+            let Some((old_id, timing)) = drained else { break };
+            self.record_drain(timing);
+            let meta = self.pending.pop_front().expect("meta frame sisa ada");
+            debug_assert_eq!(meta.0, old_id);
+            out.push(self.frame_from_scratch(meta, timing)?);
+        }
+        self.stats.wall_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        self.stats.buffer_creations = self.slots.iter().map(|c| c.creations()).sum();
+        self.stats.render_target_creations =
+            self.slots.iter().map(|c| c.targets.creations).sum();
+        self.stats.bind_group_creations +=
+            self.slots.iter().map(|c| c.bind_creations).sum::<u64>();
+        self.stats.frame_buffer_allocations = self.frame_pool.allocations;
+        self.stats.frame_buffer_reuses = self.frame_pool.reuses;
+        let tc = self.renderer.texture_cache.borrow();
+        self.stats.texture_uploads = tc.uploads - self.texture_uploads_start;
+        self.stats.texture_hits = tc.hits - self.texture_hits_start;
+        self.stats.texture_evictions = tc.evictions - self.texture_evictions_start;
+        self.stats.texture_capacity_bumps =
+            tc.capacity_overflows - self.texture_capacity_bumps_start;
+        Ok((out, self.stats))
+    }
+}
+
+/// Garis tepi untuk pass Wire: 3 tepi per segitiga dari triangle
+/// soup yang sama (atribut vertex identik). Ditulis ke pool wire
+/// per slot oleh `encode_frame`.
+fn wire_lines(built: &BuiltScene) -> Vec<f32> {
     let mut lines: Vec<f32> = Vec::with_capacity(built.triangles * 6 * VERT_FLOATS);
     for tri in built.vertices.chunks_exact(VERT_FLOATS * 3) {
         for &(a, b) in &[(0usize, 1usize), (1, 2), (2, 0)] {
@@ -1643,14 +2415,7 @@ fn wire_buffer(renderer: &GpuRenderer, built: &BuiltScene) -> Option<wgpu::Buffe
             lines.extend_from_slice(&tri[b * VERT_FLOATS..(b + 1) * VERT_FLOATS]);
         }
     }
-    let buf = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vox wire lines"),
-        size: (lines.len() * 4) as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    renderer.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&lines));
-    Some(buf)
+    lines
 }
 
 /// Jalan pintas satu frame: buat renderer lalu render. Untuk video
@@ -1746,5 +2511,242 @@ mod tests {
             gpu.adapter.is_software()
         );
         assert!(mean < 24.0, "paritas CPU/GPU meleset jauh: mean {mean}");
+    }
+
+    /// Persentil/steady-state/rasio metrik putaran kelima murni
+    /// std: nearest-rank, cold start dibuang dari steady dan
+    /// dilaporkan terpisah, rasio cache dari hitungan.
+    #[test]
+    fn persentil_steady_state_dan_rasio_cache() {
+        let samples: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        assert_eq!(percentile_ms(&samples, 50.0), 50.0);
+        assert_eq!(percentile_ms(&samples, 95.0), 95.0);
+        assert_eq!(percentile_ms(&samples, 100.0), 100.0);
+        assert_eq!(percentile_ms(&[], 95.0), 0.0);
+        let st = StageStats::from_samples(&samples);
+        assert_eq!((st.samples, st.mean_ms, st.p50_ms, st.max_ms), (100, 50.5, 50.0, 100.0));
+
+        let mut stats = GpuSequenceStats {
+            frames: 30,
+            width: 1080,
+            height: 1920,
+            wall_ms: 1000.0,
+            texture_uploads: 1,
+            texture_hits: 29,
+            texture_evictions: 0,
+            ..GpuSequenceStats::default()
+        };
+        stats.cpu_record_samples_ms = (0..30).map(|i| if i < 5 { 100.0 } else { 2.0 }).collect();
+        assert_eq!(stats.cold_start_frames(), 5);
+        assert_eq!(stats.cpu_record_stage().samples, 25);
+        assert_eq!(stats.cpu_record_stage().p95_ms, 2.0);
+        assert_eq!(stats.cold_start_totals_ms().0, 500.0);
+        assert_eq!(stats.fps(), 30.0);
+        assert!((stats.readback_mb_per_s() - 248.832).abs() < 0.001);
+        let (up, hit) = stats.texture_upload_hit_ratios();
+        assert!((up - 1.0 / 30.0).abs() < 1e-9 && (hit - 29.0 / 30.0).abs() < 1e-9);
+        assert_eq!(stats.texture_eviction_ratio(), 0.0);
+    }
+
+    /// Jalur pipelined ring Gemini harus menghasilkan piksel yang
+    /// sama persis dengan jalur sinkron lama, urutan terjaga, dan
+    /// timer tiga tahap terisi. Dilewati bila tidak ada adapter.
+    #[test]
+    fn pipelined_sama_persis_dengan_sinkron() {
+        let renderer = match GpuRenderer::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("lewati paritas pipeline GPU: {e}");
+                return;
+            }
+        };
+        let (scene, meshes) = sample_scene();
+        let q = Quality3D::final_quality();
+        // Lima frame bergerak: kubus bergeser, ring isi 3.
+        let frames: Vec<Vec<StyledObject3D>> = (0..5)
+            .map(|i| {
+                vec![StyledObject3D::new(Object3D::new(
+                    &meshes[0],
+                    Transform3D::at(-0.8 + i as f32 * 0.4, 1.0, 0.0),
+                ))]
+            })
+            .collect();
+        let sync: Vec<Pixmap> = frames
+            .iter()
+            .map(|o| renderer.render(&scene, o, &q, 160, 160).expect("sinkron").pixmap)
+            .collect();
+
+        let mut pipe = renderer.pipeline(160, 160, 3);
+        let mut piped: Vec<Pixmap> = Vec::new();
+        for o in &frames {
+            if let Some(f) = pipe.push(&scene, o, &q).expect("push pipeline") {
+                piped.push(f.pixmap);
+            }
+        }
+        let (rest, stats) = pipe.finish().expect("finish pipeline");
+        piped.extend(rest.into_iter().map(|f| f.pixmap));
+
+        assert_eq!(piped.len(), sync.len());
+        for (i, (a, b)) in sync.iter().zip(&piped).enumerate() {
+            assert_eq!(a.data(), b.data(), "frame {i} pipelined beda dari sinkron");
+        }
+        assert_eq!(stats.frames, 5);
+        assert!(stats.cpu_record_ms > 0.0 && stats.gpu_wait_ms > 0.0);
+        assert!(stats.wall_ms > 0.0);
+        // Metrik putaran kelima: sampel per frame lengkap,
+        // poll+strip = gpu_wait, throughput + env terisi.
+        assert_eq!(stats.cpu_record_samples_ms.len(), 5);
+        assert_eq!(stats.gpu_wait_samples_ms.len(), 5);
+        assert_eq!(stats.poll_wait_samples_ms.len(), 5);
+        assert_eq!(stats.strip_padding_samples_ms.len(), 5);
+        assert!((stats.poll_wait_ms + stats.strip_padding_ms - stats.gpu_wait_ms).abs() < 0.01);
+        assert!(stats.fps() > 0.0 && stats.readback_mb_per_s() > 0.0);
+        assert_eq!(stats.readback_bytes_per_frame(), 160 * 160 * 4);
+        assert!(!stats.adapter_name.is_empty() && !stats.adapter_backend.is_empty());
+        assert_eq!(stats.cold_start_frames(), 4); // sisakan 1 steady
+        assert_eq!(stats.cpu_record_stage().samples, 1);
+        eprintln!("pipeline stats: {stats}");
+    }
+    /// Putaran keempat Gemini: TextureCache dua fase (bind group
+    /// img sekali per upload, bukan per frame), FrameBufferPool
+    /// recycle, generation monoton. Scene bertekstur gambar
+    /// bergerak: pipelined identik bit-per-bit dengan sinkron.
+    #[test]
+    fn tekstur_dua_fase_dan_pool_frame() {
+        let renderer = match GpuRenderer::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("lewati tes dua fase GPU: {e}");
+                return;
+            }
+        };
+        let (scene, _) = sample_scene();
+        let q = Quality3D::final_quality();
+        let mut tex = Pixmap::new(4, 4).unwrap();
+        for (i, pxb) in tex.data_mut().chunks_exact_mut(4).enumerate() {
+            pxb.copy_from_slice(&[(i * 37 % 256) as u8, (i * 91 % 256) as u8, 200, 255]);
+        }
+        let quad = Mesh3D::quad(2.0, 2.0, crate::rgb(255, 255, 255));
+        let frames: Vec<Vec<StyledObject3D>> = (0..6)
+            .map(|i| {
+                vec![StyledObject3D::new(Object3D::new(
+                    &quad,
+                    Transform3D::at(-0.5 + i as f32 * 0.2, 1.0, 0.0),
+                ))
+                .with_texture_image(&tex)]
+            })
+            .collect();
+
+        // Sinkron + recycle: satu alokasi buffer frame untuk
+        // enam frame, sisanya pakai ulang.
+        let mut sync: Vec<Vec<u8>> = Vec::new();
+        for o in &frames {
+            let f = renderer.render(&scene, o, &q, 160, 160).expect("sinkron");
+            sync.push(f.pixmap.data().to_vec());
+            renderer.recycle_frame(f);
+        }
+        assert_eq!(renderer.frame_buffer_stats(), (1, 5));
+
+        // Generation monoton (audit risiko pertama Gemini):
+        // counter u64 naik hanya saat pembuatan ulang, tidak
+        // pernah reset/mundur; resize menaikkan generasi target.
+        let (target_gen, uniform_gen) = {
+            let cache = renderer.sync_cache.borrow();
+            (cache.targets.generation, cache.uniform.generation)
+        };
+        assert!(target_gen >= 1 && uniform_gen >= 1);
+        let _ = renderer
+            .render(&scene, &frames[0], &q, 80, 80)
+            .expect("resize");
+        let cache = renderer.sync_cache.borrow();
+        assert!(cache.targets.generation > target_gen, "generasi target naik saat resize");
+        assert!(cache.uniform.generation >= uniform_gen, "generasi uniform tidak mundur");
+        drop(cache);
+
+        // Pipelined renderer segar: tekstur diunggah + di-bind
+        // sekali, lima frame berikutnya hit cache.
+        let renderer2 = GpuRenderer::new().expect("renderer kedua");
+        let inputs: Vec<GpuFrameInput> = frames
+            .iter()
+            .map(|o| GpuFrameInput { scene: &scene, objects: o, quality: &q })
+            .collect();
+        let mut piped: Vec<Vec<u8>> = Vec::new();
+        let stats = renderer2
+            .render_sequence(&inputs, 160, 160, 3, |_i, pm| {
+                piped.push(pm.data().to_vec());
+                Ok(())
+            })
+            .expect("pipelined bertekstur");
+        assert_eq!(piped, sync, "pipelined bertekstur beda dari sinkron");
+        assert_eq!(stats.texture_uploads, 1);
+        assert_eq!(stats.texture_hits, 5);
+        // 3 slot x main/shadow/post + 1 img = 10, bukan 9 + 6.
+        assert_eq!(stats.bind_group_creations, 10);
+        assert!(stats.frame_buffer_allocations < 6);
+        assert!(stats.frame_buffer_reuses >= 3);
+        eprintln!("dua fase stats: {stats}");
+    }
+
+    /// Paritas decal teks permukaan + kain berlogo CPU vs GPU
+    /// (v0.9): alpha tekstur, teks lengkung, mesh kain dua sisi.
+    #[test]
+    fn paritas_decal_teks_dan_kain_cpu_gpu() {
+        let renderer = match GpuRenderer::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("lewati paritas decal/kain GPU: {e}");
+                return;
+            }
+        };
+        let font = crate::fallback_font().expect("font");
+        let drum = Mesh3D::cylinder(1.5, 2.4, 40, crate::rgb(120, 90, 70));
+        let text = crate::surface_text::SurfaceText::cylinder_patch(
+            &font, "VOX", 1.5, 0.8, 110.0, 0.012,
+            crate::surface_text::SurfaceTextStyle::new(crate::rgb(255, 220, 0)).bold(),
+        );
+        let mut cape = crate::cloth::Cloth::cape(
+            Vec3::new(-0.5, 1.9, -0.4), Vec3::new(0.5, 1.9, -0.4), 1.5, 18, 14,
+        );
+        cape.config.wind = Vec3::new(1.0, 1.2, -6.0);
+        for _ in 0..90 {
+            cape.step(1.0 / 60.0);
+        }
+        let cape_mesh = cape.mesh(crate::rgb(170, 30, 44));
+        let cam = Camera3D::orbit(Vec3::new(0.0, 1.2, 0.0), 7.0, 24.0, 10.0);
+        let mut scene = Scene3D::new(cam);
+        scene.background = Some(crate::rgb(24, 30, 48));
+        let objects = vec![
+            StyledObject3D::new(Object3D::new(&drum, Transform3D::at(0.0, 0.4, -1.2)))
+                .with_material(Material3D::default().smooth()),
+            text.styled(Transform3D::at(0.0, 0.7, -1.2)),
+            StyledObject3D::new(Object3D::new(&cape_mesh, Transform3D::identity()))
+                .with_material(Material3D::default().smooth()),
+        ];
+        let q = Quality3D::final_quality();
+        let cpu = render_scene3d_styled(&scene, &objects, &q, 200, 260);
+        let gpu = renderer.render(&scene, &objects, &q, 200, 260).expect("render GPU");
+        let mut diff = 0u64;
+        for (a, b) in cpu.data().iter().zip(gpu.pixmap.data()) {
+            diff += (*a as i32 - *b as i32).unsigned_abs() as u64;
+        }
+        let mean = diff as f64 / cpu.data().len() as f64;
+        let psnr = if mean > 0.0 {
+            let mse = cpu.data().iter().zip(gpu.pixmap.data())
+                .map(|(a, b)| { let d = *a as f64 - *b as f64; d * d })
+                .sum::<f64>() / cpu.data().len() as f64;
+            10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10()
+        } else { 99.0 };
+        eprintln!(
+            "decal+kain adapter {} software={} mean_abs_diff={mean:.2} PSNR={psnr:.1} dB",
+            gpu.adapter.name, gpu.adapter.is_software()
+        );
+        assert!(mean < 20.0, "paritas decal/kain meleset: mean {mean}");
+        // Tinta kuning decal harus ada di kedua renderer.
+        for (label, pm) in [("cpu", &cpu), ("gpu", &gpu.pixmap)] {
+            let yellow = pm.data().chunks_exact(4)
+                .filter(|px| px[0] > 140 && px[1] > 110 && px[2] < 100)
+                .count();
+            assert!(yellow > 60, "{label} tinta decal {yellow}");
+        }
     }
 }

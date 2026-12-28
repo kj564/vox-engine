@@ -1,6 +1,6 @@
 [package]
 name = "vox-engine"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 description = "A lightweight Rust alternative to Remotion: declarative video compositions rendered natively, no headless browser"
 license = "MIT"
@@ -32,6 +32,10 @@ optional = true
 
 [[example]]
 name = "gpu_showcase"
+required-features = ["gpu"]
+
+[[example]]
+name = "gpu_pipeline_bench"
 required-features = ["gpu"]
 
 [profile.release]

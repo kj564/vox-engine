@@ -41,6 +41,17 @@ pub mod cast;
 /// `use vox_engine::rig::*;`.
 pub mod rig;
 
+/// Teks menempel permukaan 3D (v0.9): decal ber-UV di bidang/
+/// silinder/bola + bakar ke tekstur UV, ikut cahaya/bayangan/
+/// oklusi CPU+GPU. `use vox_engine::surface_text::*;`.
+pub mod surface_text;
+
+/// Clothes simulation deterministik (v0.9): kain Verlet
+/// struktural+shear+bend, angin, anchor rig, collision
+/// plane/sphere/capsule/box, mesh dua sisi ber-UV.
+/// `use vox_engine::cloth::*;`.
+pub mod cloth;
+
 /// Partikel VFX deterministik kekuatan (api/perisai/tukar tempat/
 /// ledakan/debris/percikan, v0.7): `use vox_engine::vfx::*;`.
 pub mod vfx;
@@ -51,6 +62,27 @@ pub mod vfx;
 /// GLES. Default mati; jalur CPU tetap backend alternatif utuh.
 #[cfg(feature = "gpu")]
 pub mod gpu;
+
+/// Ring buffer readback asinkron (triple-buffering) untuk jalur GPU
+/// pipelined — ditulis Gemini, kolaborator AI, putaran pertama
+/// kolaborasi upgrade pipeline (28 Dec 2026). Bagian murni std
+/// (layout + scheduler) selalu tersedia dan teruji tanpa GPU;
+/// implementasi wgpu-nya di balik feature `gpu`.
+pub mod readback_ring;
+
+/// Cache persisten pipeline GPU (buffer pool per slot in-flight,
+/// texture cache LRU dua fase, frame buffer pool) — desain
+/// Gemini, kolaborator AI, putaran kedua dan keempat kolaborasi
+/// upgrade pipeline (28 Dec 2026). Bagian murni std selalu
+/// tersedia; implementasi wgpu di balik feature `gpu`.
+pub mod gpu_cache;
+
+/// Pool render target per slot in-flight (shadow/color/depth/
+/// depth-packed/out) — desain Gemini, kolaborator AI, putaran
+/// ketiga kolaborasi upgrade pipeline (28 Dec 2026). Bagian
+/// murni std selalu tersedia; implementasi wgpu di balik
+/// feature `gpu`.
+pub mod render_targets;
 
 #[derive(Clone, Copy, Debug)]
 pub struct VideoConfig {

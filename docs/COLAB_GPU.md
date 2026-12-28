@@ -10,7 +10,18 @@ notebook dijalankan sendiri di browser, tanpa SSH/remote-control.
    **Runtime → Change runtime type → GPU** (T4/L4 apa pun yang
    diberikan gratis).
 2. Upload `docs/colab-gpu.ipynb` dari repo ini, atau salin sel-selnya.
-3. Jalankan semua sel berurutan. Sel pemeriksaan Vulkan memasang
+3. Jalankan semua sel berurutan. Sel patch menanam base64 semua file
+   yang berubah sejak v0.7 ter-push (99b48d7) — `src/gpu.rs`,
+   `src/readback_ring.rs`, `src/gpu_cache.rs`,
+   `src/render_targets.rs`, `src/lib.rs`,
+   `src/scene3d.rs`, `Cargo.toml`, `Cargo.lock`,
+   `examples/gpu_showcase.rs`, `examples/gpu_pipeline_bench.rs`,
+   README dan docs — identik byte-per-byte dengan working tree,
+   karena `gpu.rs` kini bergantung modul readback ring + cache +
+   render target pool (kolaborasi Gemini putaran 1–5: ring
+   triple-buffering, buffer pool + texture cache dua fase
+   ensure/get_bind_group, RenderTargetPool per slot in-flight,
+   FrameBufferPool, metrik persentil steady-state satu run). Sel pemeriksaan Vulkan memasang
    userspace Vulkan NVIDIA yang tidak ada di image Colab (driver-nya
    compute-only: tanpa loader, tanpa `libGLX_nvidia`/`nvidia_icd.json`;
    backend Linux wajib Vulkan, GLES/GL sengaja dikeluarkan karena
@@ -30,7 +41,21 @@ notebook dijalankan sendiri di browser, tanpa SSH/remote-control.
    CPU vs GPU dan mencetak:
    - nama adapter + backend (harus GPU NVIDIA, bukan llvmpipe),
    - mean_abs_diff + PSNR paritas,
-   - benchmark ms/frame CPU vs GPU 540×960.
+   - benchmark ms/frame CPU vs GPU 540×960,
+   - dari `gpu_pipeline_bench`: persentil steady-state
+     p50/p95/max per tahap cpu_record/gpu_wait/poll_wait/
+     strip_padding_memcpy/encode (cold start 5 frame terpisah),
+     throughput fps + readback MB/s, rasio upload/hit/eviction
+     TextureCache + capacity bump, statistik render target +
+     bind group per slot, frame buffer alokasi/pakai ulang, dan
+     environment adapter/driver/ffmpeg_flags; checksum sinkron
+     dan pipelined harus sama (paritas bit-per-bit).
+   - ringkasan `nvidia-smi dmon -s u` yang jalan di background
+     selama `gpu_pipeline_bench`: kolom sm + enc (rata-rata dan
+     maks persen), supaya utilisasi GPU dan NVENC terbaca satu
+     run dengan metrik engine. Encode bench adalah proksi
+     checksum CPU, jadi enc wajar mendekati nol sampai jalur
+     NVENC dipakai contoh episode.
 4. Unduh `out/gpu-showcase-*.png` dari panel Files bila mau bukti
    visual; kirim output teks sel terakhir untuk dicatat.
 
@@ -67,6 +92,10 @@ export PATH="$HOME/.cargo/bin:$PATH"
 git clone https://github.com/kj564/vox-engine.git
 cd vox-engine
 cargo run --release --features gpu --example gpu_showcase
+nvidia-smi dmon -s u -d 1 > /tmp/dmon.txt &
+DMON=$!
+cargo run --release --features gpu --example gpu_pipeline_bench
+kill $DMON; cat /tmp/dmon.txt   # baca kolom sm + enc
 ```
 
 Catatan: contoh `gpu_showcase` mandiri dari repo ter-push (tidak

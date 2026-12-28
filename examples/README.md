@@ -12,6 +12,8 @@ proves it and the smallest snippet that uses it.
 | `demo_kepiting` | v0.2.0 canvas API: free paths, gradients, rotated ellipses, clip, semantic groups, arc text, Series/Loop, GIF + alpha video |
 | `in_this_town` | v0.4 3D: blocky town story (procedural buildings/windows/lamps/cars, generic blocky character walking), cinematic push-in/tracking/orbit/pull-back, golden-hour fog + outline, word-by-word center captions, synthesized arpeggio; 1080×1920 ssaa2 |
 | `big_update_v070` | v0.7 action: rig artikulasi humanoid/monster + pose prosedural, VFX partikel (api/perisai/tukar tempat/ledakan), PBR roughness/metalness, kamera sinematik dolly/shake; pass final/clay/wire/siluet + measure |
+| `cloth_text_showcase` | v0.9 teks permukaan 3D + clothes simulation: cape kain berlogo VOX ter-anchor bahu + collision capsule, dinding silinder lengkung MARTAPURA, papan datar GERBANG, bendera kain VOX; kamera orbit, frame kunci + contact sheet + MP4 vertikal |
+| `cloth_bench` | v0.9 solver kain 24x18: ms/frame pada 24/30/60 fps + write_mesh + strain |
 | `gpu_showcase` | v0.8 backend GPU penuh (feature `gpu`): adegan action CPU vs GPU, PSNR paritas, pass clay/wire GPU, benchmark ms/frame; bukti Colab T4 di `docs/colab-gpu.ipynb` |
 | `bench_3d` | 3D raster speed: town scene ~490 objects at 540×960 / 1080×1920, ssaa 1 vs 2 |
 | `bench_canvas` | Raster speed of the primitive fast paths (300 frames 1280×720) |
