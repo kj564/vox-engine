@@ -277,8 +277,8 @@ fn main() {
 
     let mut cape_mesh = Mesh3D {
         positions: Vec::new(), indices: Vec::new(), face_colors: Vec::new(),
-        uvs: Vec::new(), normals: Vec::new(),
-    };
+        uvs: Vec::new(), normals: Vec::new(), vertex_ao: Vec::new(), face_materials: Vec::new(),
+};
     let mut flag_mesh = cape_mesh.clone();
 
     let quality = Quality3D {

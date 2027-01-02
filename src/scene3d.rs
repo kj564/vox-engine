@@ -424,6 +424,37 @@ impl Default for Scene3D {
 
 // ---------- Mesh & objek ----------
 
+/// Hasil `Mesh3D::audit`: kontrak geometry bersama modeling,
+/// glTF/OBJ import, raster, dan path tracer. `signed_volume`
+/// negatif = winding mayoritas terbalik (normal ke dalam).
+#[derive(Clone, Debug, Default)]
+pub struct MeshAudit {
+    pub vertices: usize,
+    pub triangles: usize,
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+    pub surface_area: f64,
+    pub signed_volume: f64,
+    pub duplicate_position_vertices: usize,
+    pub degenerate_triangles: usize,
+    pub out_of_range_triangles: usize,
+    pub non_finite_positions: usize,
+    pub non_finite_uvs: usize,
+    pub zero_normals: usize,
+    pub non_unit_normals: usize,
+    pub open_edges: usize,
+    pub nonmanifold_edges: usize,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl MeshAudit {
+    pub fn is_valid(&self) -> bool { self.errors.is_empty() }
+    pub fn is_watertight(&self) -> bool {
+        self.triangles > 0 && self.open_edges == 0 && self.nonmanifold_edges == 0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Mesh3D {
     pub positions: Vec<Vec3>,
@@ -436,11 +467,27 @@ pub struct Mesh3D {
     pub uvs: Vec<[f32; 2]>,
     /// Normal per vertex untuk smooth shading (v0.6); kosong = flat.
     pub normals: Vec<Vec3>,
+    /// AO baked per vertex 0..1 (v0.11); kosong = 1.0 semua.
+    /// Kontrak: kosong atau == positions.len(), nilai finite 0..=1.
+    pub vertex_ao: Vec<f32>,
+    /// Material group per segitiga (v0.11); kosong = grup 0 semua.
+    /// Kontrak: kosong atau == indices.len(). Grup dipakai
+    /// raster/PT/glTF untuk batch per material tanpa menebak warna.
+    pub face_materials: Vec<u16>,
+}
+
+/// Satu material group: rentang segitiga se-material sesudah
+/// `Mesh3D::material_groups` mengurutkan indeks per grup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaterialGroup {
+    pub material: u16,
+    pub start: usize,
+    pub count: usize,
 }
 
 impl Mesh3D {
     pub fn new(positions: Vec<Vec3>, indices: Vec<[u32; 3]>, face_colors: Vec<Color>) -> Self {
-        Self { positions, indices, face_colors, uvs: Vec::new(), normals: Vec::new() }
+        Self { positions, indices, face_colors, uvs: Vec::new(), normals: Vec::new(), vertex_ao: Vec::new(), face_materials: Vec::new() }
     }
 
     pub fn with_uvs(mut self, uvs: Vec<[f32; 2]>) -> Self {
@@ -451,9 +498,138 @@ impl Mesh3D {
         self.normals = normals;
         self
     }
+    pub fn with_vertex_ao(mut self, vertex_ao: Vec<f32>) -> Self {
+        self.vertex_ao = vertex_ao;
+        self
+    }
+    pub fn with_face_materials(mut self, face_materials: Vec<u16>) -> Self {
+        self.face_materials = face_materials;
+        self
+    }
+    /// AO vertex i; 1.0 bila tidak di-bake.
+    pub fn ao_at(&self, i: usize) -> f32 {
+        self.vertex_ao.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0)
+    }
+    /// Material segitiga ti; 0 bila tanpa grup.
+    pub fn material_at(&self, ti: usize) -> u16 {
+        self.face_materials.get(ti).copied().unwrap_or(0)
+    }
+    /// Urutkan segitiga per material (stabil), face_colors ikut,
+    /// kembalikan rentang grup untuk draw batch per material.
+    pub fn material_groups(&mut self) -> Vec<MaterialGroup> {
+        let n = self.indices.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&ti| self.material_at(ti));
+        let idx: Vec<_> = order.iter().map(|&ti| self.indices[ti]).collect();
+        if self.face_colors.len() == n {
+            self.face_colors = order.iter().map(|&ti| self.face_colors[ti]).collect();
+        }
+        if self.face_materials.len() == n {
+            self.face_materials = order.iter().map(|&ti| self.face_materials[ti]).collect();
+        }
+        self.indices = idx;
+        let mut groups: Vec<MaterialGroup> = Vec::new();
+        for ti in 0..n {
+            let m = self.material_at(ti);
+            match groups.last_mut() {
+                Some(g) if g.material == m => g.count += 1,
+                _ => groups.push(MaterialGroup { material: m, start: ti, count: 1 }),
+            }
+        }
+        groups
+    }
+    /// Pecah jadi mesh per material group (usul Claude mesh_tools):
+    /// atribut per-vertex disalin utuh, indeks segitiga grup saja.
+    /// Render gabungan vs hasil pecah harus paritas pixel.
+    pub fn split_by_material(&self) -> Vec<(u16, Mesh3D)> {
+        let mut mats: Vec<u16> = (0..self.indices.len()).map(|ti| self.material_at(ti)).collect();
+        mats.sort_unstable(); mats.dedup();
+        mats.into_iter().map(|mat| {
+            let mut m = Mesh3D {
+                positions: self.positions.clone(), indices: Vec::new(),
+                face_colors: Vec::new(), uvs: self.uvs.clone(),
+                normals: self.normals.clone(), vertex_ao: self.vertex_ao.clone(),
+                face_materials: Vec::new(),
+            };
+            for ti in 0..self.indices.len() {
+                if self.material_at(ti) == mat {
+                    m.indices.push(self.indices[ti]);
+                    if self.face_colors.len() == self.indices.len() {
+                        m.face_colors.push(self.face_colors[ti]);
+                    }
+                    m.face_materials.push(mat);
+                }
+            }
+            (mat, m)
+        }).collect()
+    }
+    /// Guard winding usul Gemini: balik segitiga yang normal mukanya
+    /// menghadap ke `center` (winding terbalik = shading gelap total).
+    /// Hanya untuk mesh tertutup cembung-ish; kembalikan jumlah dibalik.
+    pub fn fix_inverted_winding(&mut self, center: Vec3) -> usize {
+        let mut flipped = 0;
+        for tri in &mut self.indices {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if a >= self.positions.len() || b >= self.positions.len() || c >= self.positions.len() { continue; }
+            let (p, q, r) = (self.positions[a], self.positions[b], self.positions[c]);
+            let n = (q - p).cross(r - p);
+            let centroid = (p + q + r) * (1.0 / 3.0);
+            if n.length() > 1e-12 && n.dot(centroid - center) < 0.0 {
+                tri.swap(1, 2);
+                flipped += 1;
+            }
+        }
+        flipped
+    }
+    /// Normal crease-split usul Gemini: rata-rata muka berbagi posisi,
+    /// tapi muka yang menyimpang > `crease_deg` dari normal terakumulasi
+    /// mendapat vertex duplikat (UV/AO disalin) agar rim disc/pad tetap
+    /// tajam, tidak bleed. Kembalikan jumlah vertex hasil split.
+    pub fn recompute_crease_split_normals(&mut self, crease_deg: f32) -> usize {
+        let cos_t = crease_deg.clamp(0.0, 180.0).to_radians().cos();
+        let face_n: Vec<Vec3> = self.indices.iter().map(|t| {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if a >= self.positions.len() || b >= self.positions.len() || c >= self.positions.len() {
+                Vec3::ZERO
+            } else {
+                (self.positions[b] - self.positions[a]).cross(self.positions[c] - self.positions[a])
+            }
+        }).collect();
+        let mut acc = vec![Vec3::ZERO; self.positions.len()];
+        let mut seeded = vec![false; self.positions.len()];
+        let mut splits = 0;
+        for ti in 0..self.indices.len() {
+            let fn_u = face_n[ti].normalize();
+            if fn_u.length() < 0.5 { continue; }
+            for corner in 0..3 {
+                let idx = self.indices[ti][corner] as usize;
+                if idx >= acc.len() { continue; }
+                if !seeded[idx] {
+                    acc[idx] = face_n[ti];
+                    seeded[idx] = true;
+                } else if acc[idx].normalize().dot(fn_u) >= cos_t {
+                    acc[idx] = acc[idx] + face_n[ti];
+                } else {
+                    // Split: duplikat vertex, atribut per-vertex ikut.
+                    self.positions.push(self.positions[idx]);
+                    if self.uvs.len() == acc.len() { let uv = self.uvs[idx]; self.uvs.push(uv); }
+                    if self.vertex_ao.len() == acc.len() { let ao = self.vertex_ao[idx]; self.vertex_ao.push(ao); }
+                    acc.push(face_n[ti]);
+                    seeded.push(true);
+                    self.indices[ti][corner] = (self.positions.len() - 1) as u32;
+                    splits += 1;
+                }
+            }
+        }
+        self.normals = acc.iter().map(|n| n.normalize()).collect();
+        splits
+    }
 
     /// Hitung normal vertex rata-rata (smooth) dari muka yang berbagi
     /// posisi persis sama. Untuk mesh OBJ tanpa `vn` / primitif kasar.
+    /// O(vertex + segitiga): duplikat posisi dikelompokkan via hash
+    /// bit posisi persis (-0.0 dinormalkan ke 0.0). Versi lama O(n^2)
+    /// terukur 1390 ms pada sphere 49.601 vertex (bench 2027-01-02).
     pub fn compute_smooth_normals(&mut self) {
         let mut acc = vec![Vec3::ZERO; self.positions.len()];
         for tri in &self.indices {
@@ -463,24 +639,162 @@ impl Mesh3D {
             }
             let n = (self.positions[b] - self.positions[a])
                 .cross(self.positions[c] - self.positions[a]);
-            // Sebarkan ke semua vertex berposisi sama (mesh hasil
-            // ekspansi OBJ punya vertex duplikat per sudut).
             for &i in &[a, b, c] {
                 acc[i] = acc[i] + n;
             }
         }
-        // Rata-ratakan duplikat posisi persis.
-        let mut out = vec![Vec3::ZERO; self.positions.len()];
-        for i in 0..self.positions.len() {
-            let mut sum = Vec3::ZERO;
-            for j in 0..self.positions.len() {
-                if self.positions[j] == self.positions[i] {
-                    sum = sum + acc[j];
-                }
-            }
-            out[i] = sum.normalize();
+        let key = |p: Vec3| {
+            let b = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
+            (b(p.x), b(p.y), b(p.z))
+        };
+        let mut groups: std::collections::HashMap<(u32, u32, u32), Vec3> =
+            std::collections::HashMap::with_capacity(self.positions.len());
+        for (i, p) in self.positions.iter().enumerate() {
+            let e = groups.entry(key(*p)).or_insert(Vec3::ZERO);
+            *e = *e + acc[i];
         }
-        self.normals = out;
+        self.normals = self.positions.iter()
+            .map(|p| groups.get(&key(*p)).copied().unwrap_or(Vec3::ZERO).normalize())
+            .collect();
+    }
+
+    /// Buang segitiga degenerate (luas ~0: pole berimpit, indeks
+    /// berulang) dan yang indeksnya di luar jangkauan, menjaga
+    /// `face_colors` tetap sejajar. Usul Gemini
+    /// (sanitize_poles_and_degenerates) diadaptasi ke API asli:
+    /// pole primitif sendiri sudah fan tunggal, ini jaring pengaman
+    /// untuk mesh impor/rakitan. Mengembalikan jumlah dibuang.
+    pub fn sanitize_degenerates(&mut self) -> usize {
+        let before = self.indices.len();
+        let has_colors = self.face_colors.len() == before;
+        let has_mats = self.face_materials.len() == before;
+        let mut idx = Vec::with_capacity(before);
+        let mut colors = Vec::with_capacity(if has_colors { before } else { 0 });
+        let mut mats = Vec::with_capacity(if has_mats { before } else { 0 });
+        for (ti, tri) in self.indices.iter().enumerate() {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if a >= self.positions.len() || b >= self.positions.len() || c >= self.positions.len() {
+                continue;
+            }
+            let n = (self.positions[b] - self.positions[a])
+                .cross(self.positions[c] - self.positions[a]);
+            if n.length() < 1e-12 { continue; }
+            idx.push(*tri);
+            if has_colors { colors.push(self.face_colors[ti]); }
+            if has_mats { mats.push(self.face_materials[ti]); }
+        }
+        self.indices = idx;
+        if has_colors { self.face_colors = colors; }
+        if has_mats { self.face_materials = mats; }
+        before - self.indices.len()
+    }
+
+    /// Audit kontrak geometry (P0 kolaborasi Gemini+Claude+ChatGPT):
+    /// satu definisi "mesh valid" untuk modeling/glTF/OBJ/raster/PT,
+    /// bukan tiap jalur menebak sendiri. Error = melanggar kontrak
+    /// (panjang atribut, indeks, non-finite); warning = kualitas
+    /// (degenerate, tepi terbuka/nonmanifold, duplikat posisi).
+    /// Deterministik, O(vertex + segitiga).
+    pub fn audit(&self) -> MeshAudit {
+        let mut a = MeshAudit {
+            vertices: self.positions.len(),
+            triangles: self.indices.len(),
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ZERO,
+            ..Default::default()
+        };
+        if !self.face_colors.is_empty() && self.face_colors.len() != self.indices.len() {
+            a.errors.push(format!("face_colors {} != triangles {}", self.face_colors.len(), self.indices.len()));
+        }
+        if !self.uvs.is_empty() && self.uvs.len() != self.positions.len() {
+            a.errors.push(format!("uvs {} != vertices {}", self.uvs.len(), self.positions.len()));
+        }
+        if !self.normals.is_empty() && self.normals.len() != self.positions.len() {
+            a.errors.push(format!("normals {} != vertices {}", self.normals.len(), self.positions.len()));
+        }
+        if !self.vertex_ao.is_empty() && self.vertex_ao.len() != self.positions.len() {
+            a.errors.push(format!("vertex_ao {} != vertices {}", self.vertex_ao.len(), self.positions.len()));
+        }
+        if self.vertex_ao.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+            a.errors.push("vertex_ao di luar 0..=1 / non-finite".to_string());
+        }
+        if !self.face_materials.is_empty() && self.face_materials.len() != self.indices.len() {
+            a.errors.push(format!("face_materials {} != triangles {}", self.face_materials.len(), self.indices.len()));
+        }
+        let key = |p: Vec3| {
+            let b = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
+            (b(p.x), b(p.y), b(p.z))
+        };
+        let mut seen: std::collections::HashMap<(u32, u32, u32), usize> = Default::default();
+        let (mut lo, mut hi) = (Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY),
+                                Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY));
+        for p in &self.positions {
+            if !p.is_finite() { a.non_finite_positions += 1; continue; }
+            lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+            let n = seen.entry(key(*p)).or_insert(0);
+            *n += 1;
+            if *n > 1 { a.duplicate_position_vertices += 1; }
+        }
+        if self.positions.iter().any(|p| p.is_finite()) {
+            a.bounds_min = lo;
+            a.bounds_max = hi;
+        }
+        a.non_finite_uvs = self.uvs.iter().filter(|uv| !uv[0].is_finite() || !uv[1].is_finite()).count();
+        a.zero_normals = self.normals.iter().filter(|n| n.length() <= 1e-9).count();
+        a.non_unit_normals = self.normals.iter()
+            .filter(|n| { let l = n.length(); l > 1e-9 && (l - 1.0).abs() > 1e-3 }).count();
+        let mut edges: std::collections::HashMap<(u32, u32), u32> = Default::default();
+        for tri in &self.indices {
+            if tri.iter().any(|&i| i as usize >= self.positions.len()) {
+                a.out_of_range_triangles += 1;
+                continue;
+            }
+            let (p, q, r) = (self.positions[tri[0] as usize],
+                             self.positions[tri[1] as usize],
+                             self.positions[tri[2] as usize]);
+            let cross = (q - p).cross(r - p);
+            let area2 = cross.length();
+            if area2 <= 1e-12 || tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
+                a.degenerate_triangles += 1;
+            }
+            a.surface_area += area2 as f64 * 0.5;
+            a.signed_volume += p.dot(q.cross(r)) as f64 / 6.0;
+            for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                *edges.entry((u.min(v), u.max(v))).or_insert(0) += 1;
+            }
+        }
+        a.open_edges = edges.values().filter(|&&n| n == 1).count();
+        a.nonmanifold_edges = edges.values().filter(|&&n| n > 2).count();
+        if a.non_finite_positions > 0 {
+            a.errors.push(format!("{} posisi non-finite", a.non_finite_positions));
+        }
+        if a.non_finite_uvs > 0 {
+            a.errors.push(format!("{} uv non-finite", a.non_finite_uvs));
+        }
+        if a.out_of_range_triangles > 0 {
+            a.errors.push(format!("{} segitiga indeks di luar jangkauan", a.out_of_range_triangles));
+        }
+        if a.degenerate_triangles > 0 {
+            a.warnings.push(format!("{} segitiga degenerate", a.degenerate_triangles));
+        }
+        if a.open_edges > 0 {
+            a.warnings.push(format!("{} tepi terbuka (bukan watertight)", a.open_edges));
+        }
+        if a.nonmanifold_edges > 0 {
+            a.warnings.push(format!("{} tepi nonmanifold", a.nonmanifold_edges));
+        }
+        if a.zero_normals > 0 {
+            a.warnings.push(format!("{} normal nol", a.zero_normals));
+        }
+        a
+    }
+
+    /// Gerbang kontrak: Ok(audit) bila tanpa error. Warning tidak
+    /// menggagalkan (mesh terbuka sah untuk jalan/decal/kain).
+    pub fn validate_contract(&self) -> Result<MeshAudit, MeshAudit> {
+        let a = self.audit();
+        if a.is_valid() { Ok(a) } else { Err(a) }
     }
 
     /// Muat mesh Wavefront OBJ dari teks: `v`, `vt`, `vn`, `f`
@@ -570,6 +884,7 @@ impl Mesh3D {
             face_colors,
             uvs: if has_uv { uvs } else { Vec::new() },
             normals: if has_n { normals } else { Vec::new() },
+            vertex_ao: Vec::new(), face_materials: Vec::new(),
         })
     }
 
@@ -612,7 +927,7 @@ impl Mesh3D {
         let uvs: Vec<[f32; 2]> = (0..6)
             .flat_map(|_| [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
             .collect();
-        Self { positions, indices, face_colors: colors, uvs, normals: Vec::new() }
+        Self { positions, indices, face_colors: colors, uvs, normals: Vec::new(), vertex_ao: Vec::new(), face_materials: Vec::new() }
     }
 
     pub fn cube(size: f32, face_colors: [Color; 6]) -> Self {
@@ -638,6 +953,7 @@ impl Mesh3D {
             face_colors: vec![color, color],
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
             normals: vec![Vec3::Y; 4],
+            vertex_ao: Vec::new(), face_materials: Vec::new(),
         }
     }
 
@@ -686,49 +1002,60 @@ impl Mesh3D {
         }
         uvs.push([0.5, 0.5]); normals.push(Vec3::new(0.0, -1.0, 0.0));
         uvs.push([0.5, 0.5]); normals.push(Vec3::Y);
-        Self { positions, indices, face_colors: colors, uvs, normals }
+        Self { positions, indices, face_colors: colors, uvs, normals, vertex_ao: Vec::new(), face_materials: Vec::new() }
     }
 
     /// Bola UV berpusat di origin (kepala membulat, lampu, planet).
     /// Shading flat per segmen; 24×16 cukup halus untuk ukuran Shorts.
     pub fn sphere(radius: f32, width_seg: u32, height_seg: u32, color: Color) -> Self {
         let (ws, hs) = (width_seg.max(4), height_seg.max(3));
-        let mut positions = Vec::new();
-        for j in 0..=hs {
+        // Pole = satu vertex + fan (dulu cincin ws+1 vertex berimpit
+        // di tiap pole -> segitiga degenerate + normal pole acak).
+        // Seam UV tetap diduplikasi per cincin agar tekstur tidak
+        // meregang melintasi u=1->0.
+        let mut positions = vec![Vec3::new(0.0, radius, 0.0)];
+        let mut uvs = vec![[0.5, 1.0]];
+        let mut normals = vec![Vec3::Y];
+        for j in 1..hs {
             let phi = j as f32 / hs as f32 * std::f32::consts::PI;
             for i in 0..=ws {
                 let theta = i as f32 / ws as f32 * std::f32::consts::TAU;
-                positions.push(Vec3::new(
+                let p = Vec3::new(
                     radius * phi.sin() * theta.sin(),
                     radius * phi.cos(),
                     radius * phi.sin() * theta.cos(),
-                ));
+                );
+                positions.push(p);
+                uvs.push([i as f32 / ws as f32, 1.0 - j as f32 / hs as f32]);
+                normals.push(p.normalize());
             }
         }
-        let mut indices = Vec::new();
-        let mut colors = Vec::new();
+        let bottom = positions.len() as u32;
+        positions.push(Vec3::new(0.0, -radius, 0.0));
+        uvs.push([0.5, 0.0]);
+        normals.push(Vec3::new(0.0, -1.0, 0.0));
         let stride = ws + 1;
-        for j in 0..hs {
+        let ring = |j: u32| 1 + (j - 1) * stride; // j=1..hs-1
+        let mut indices = Vec::new();
+        for i in 0..ws {
+            indices.push([0, ring(1) + i, ring(1) + i + 1]); // fan atas
+        }
+        for j in 1..hs - 1 {
             for i in 0..ws {
-                let a = j * stride + i;
+                let a = ring(j) + i;
                 let b = a + 1;
                 let c = a + stride;
                 let d = c + 1;
-                // Winding keluar: phi turun dari kutub atas.
                 indices.push([a, c, b]);
                 indices.push([b, c, d]);
-                colors.extend_from_slice(&[color; 2]);
             }
         }
-        let mut uvs = Vec::with_capacity(positions.len());
-        let mut normals = Vec::with_capacity(positions.len());
-        for j in 0..=hs {
-            for i in 0..=ws {
-                uvs.push([i as f32 / ws as f32, 1.0 - j as f32 / hs as f32]);
-                normals.push(positions[(j * stride + i) as usize].normalize());
-            }
+        let last = ring(hs - 1);
+        for i in 0..ws {
+            indices.push([last + i, bottom, last + i + 1]); // fan bawah
         }
-        Self { positions, indices, face_colors: colors, uvs, normals }
+        let colors = vec![color; indices.len()];
+        Self { positions, indices, face_colors: colors, uvs, normals, vertex_ao: Vec::new(), face_materials: Vec::new() }
     }
 
     /// Kerucut sumbu Y: alas lingkaran di −h/2, puncak di +h/2
@@ -762,7 +1089,7 @@ impl Mesh3D {
         }
         uvs.push([0.5, 1.0]); normals.push(Vec3::Y);
         uvs.push([0.5, 0.5]); normals.push(Vec3::new(0.0, -1.0, 0.0));
-        Self { positions, indices, face_colors: colors, uvs, normals }
+        Self { positions, indices, face_colors: colors, uvs, normals, vertex_ao: Vec::new(), face_materials: Vec::new() }
     }
 
     /// Quad XY `w × h` menghadap +Z (jendela, papan, decal wajah datar).
@@ -779,6 +1106,7 @@ impl Mesh3D {
             face_colors: vec![color, color],
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
             normals: vec![Vec3::new(0.0, 0.0, 1.0); 4],
+            vertex_ao: Vec::new(), face_materials: Vec::new(),
         }
     }
 }
@@ -1104,6 +1432,26 @@ impl Default for Shadow3D {
     }
 }
 
+impl Shadow3D {
+    /// Ukuran satu texel shadow-map dalam satuan dunia.
+    pub fn texel_world(&self) -> f32 {
+        2.0 * self.extent.max(0.01) / self.size.clamp(128, 2048) as f32
+    }
+    /// Offset sepanjang normal sebelum sampling (anti-acne).
+    /// Dulu tetap 0,06 di CPU+GPU: di extent kecil (Kamja 1,3)
+    /// itu ~24 texel -> bayangan lepas (peter-panning), di extent
+    /// besar kurang dari 1 texel -> acne. Sekarang 1,5 texel.
+    pub fn normal_offset(&self) -> f32 {
+        (self.texel_world() * 1.5).clamp(0.004, 0.08)
+    }
+    /// Bias membesar di muka grazing (ndotl kecil) tempat acne
+    /// muncul; muka menghadap cahaya bias dasar saja agar kontak
+    /// bayangan tetap rapat. CPU dan GPU memakai rumus sama.
+    pub fn slope_bias_scale(ndotl: f32) -> f32 {
+        1.0 + 3.0 * (1.0 - ndotl.clamp(0.0, 1.0))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PointLight3D {
     pub position: Vec3,
@@ -1136,6 +1484,41 @@ pub struct RimLight3D {
     pub power: f32,
 }
 
+/// Environment IBL gradient (M1 roadmap Gemini): langit/horizon/
+/// tanah + glow matahari. Memberi logam/PBR sesuatu untuk
+/// dipantulkan (kritik glTF void) dan ambient berwarna arah.
+#[derive(Clone, Copy, Debug)]
+pub struct Environment3D {
+    pub sky: Color,
+    pub horizon: Color,
+    pub ground: Color,
+    pub sun_direction: Vec3,
+    pub sun_color: Color,
+    pub intensity: f32,
+}
+impl Environment3D {
+    pub fn jakarta_neon() -> Self {
+        Self { sky: rgb(18, 24, 58), horizon: rgb(92, 52, 96), ground: rgb(16, 18, 28),
+               sun_direction: Vec3::new(0.4, 0.55, 0.6), sun_color: rgb(255, 190, 130), intensity: 1.0 }
+    }
+    pub fn studio() -> Self {
+        Self { sky: rgb(190, 215, 240), horizon: rgb(235, 225, 205), ground: rgb(70, 64, 58),
+               sun_direction: Vec3::new(0.5, 0.8, 0.6), sun_color: rgb(255, 240, 220), intensity: 1.0 }
+    }
+    /// Sampel environment arah `dir` (RGB linear-ish 0..1).
+    pub fn sample(&self, dir: Vec3) -> (f32, f32, f32) {
+        let d = dir.normalize();
+        let t = d.y.clamp(-1.0, 1.0);
+        let (a, b, k) = if t >= 0.0 { (self.horizon, self.sky, t.powf(0.6)) }
+                        else { (self.horizon, self.ground, (-t).powf(0.6)) };
+        let sun = d.dot(self.sun_direction.normalize()).max(0.0).powf(24.0);
+        let i = self.intensity.max(0.0);
+        ((a.red() + (b.red() - a.red()) * k + self.sun_color.red() * sun * 0.8) * i,
+         (a.green() + (b.green() - a.green()) * k + self.sun_color.green() * sun * 0.8) * i,
+         (a.blue() + (b.blue() - a.blue()) * k + self.sun_color.blue() * sun * 0.8) * i)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Quality3D {
     /// Thread raster per band baris. 1 = jalur lama. Naikkan untuk
@@ -1153,11 +1536,13 @@ pub struct Quality3D {
     pub point_lights: Vec<PointLight3D>,
     pub pass: RenderPass3D,
     pub rim_light: Option<RimLight3D>,
+    /// Environment IBL gradient; None = jalur lama persis.
+    pub environment: Option<Environment3D>,
 }
 
 impl Default for Quality3D {
     fn default() -> Self {
-        Self { threads: 1, fxaa: false, shadows: None, hemisphere: None, point_lights: Vec::new(), pass: RenderPass3D::Final, rim_light: None }
+        Self { threads: 1, fxaa: false, shadows: None, hemisphere: None, point_lights: Vec::new(), pass: RenderPass3D::Final, rim_light: None, environment: None }
     }
 }
 
@@ -1168,6 +1553,7 @@ impl Quality3D {
     }
     pub fn with_pass(mut self, pass: RenderPass3D) -> Self { self.pass = pass; self }
     pub fn with_rim(mut self, rim: RimLight3D) -> Self { self.rim_light = Some(rim); self }
+    pub fn with_environment(mut self, env: Environment3D) -> Self { self.environment = Some(env); self }
     /// Final episode: FXAA + shadow-map + hemisferik.
     pub fn final_quality() -> Self {
         Self {
@@ -1178,6 +1564,7 @@ impl Quality3D {
             point_lights: Vec::new(),
             pass: RenderPass3D::Final,
             rim_light: None,
+            environment: None,
         }
     }
 }
@@ -1206,6 +1593,7 @@ fn shade_color(
     world_pos: Vec3,
     rim: Option<RimLight3D>,
     pbr: Option<Pbr3D>,
+    environment: Option<Environment3D>,
 ) -> (f32, f32, f32, f32) {
     let ambient = light.ambient.clamp(0.0, 1.0);
     let diffuse = normal.dot(light_dir).max(0.0);
@@ -1281,9 +1669,18 @@ fn shade_color(
             g += lc.green() * spec * (f0.1 + (1.0 - f0.1) * fres5);
             b += lc.blue() * spec * (f0.2 + (1.0 - f0.2) * fres5);
         }
-        // Refleksi lingkungan hemisferik: langit di atas, tanah di
-        // bawah, kuat di tepi (Fresnel) dan permukaan halus/logam.
-        if let Some((sky, ground)) = hemisphere {
+        // Refleksi environment IBL gradient (M1) bila ada; fallback
+        // hemisferik lama. Kuat di Fresnel + permukaan halus/logam.
+        if let Some(env) = environment {
+            let ndv2 = normal.dot(view_dir);
+            let refl = normal * (2.0 * ndv2) - view_dir;
+            let ec = env.sample(refl);
+            let fres = 0.04 + 0.96 * (1.0 - ndv2.max(0.0)).powi(5);
+            let k = (0.25 + fres) * (1.0 - p.roughness * 0.8) * (0.3 + metal * 0.7) * (1.0 - e);
+            r += ec.0 * k * (0.04 + (br - 0.04) * metal).max(0.04) * 3.0;
+            g += ec.1 * k * (0.04 + (bg - 0.04) * metal).max(0.04) * 3.0;
+            b += ec.2 * k * (0.04 + (bb - 0.04) * metal).max(0.04) * 3.0;
+        } else if let Some((sky, ground)) = hemisphere {
             let refl = Vec3::new(
                 -view_dir.x + 2.0 * normal.x * normal.dot(view_dir),
                 -view_dir.y + 2.0 * normal.y * normal.dot(view_dir),
@@ -1550,22 +1947,24 @@ struct ShadowMap {
     extent: f32,
     strength: f32,
     bias: f32,
+    normal_offset: f32,
+    light_dir: Vec3,
 }
 
 impl ShadowMap {
-    fn sample_uv(&self, u: f32, v: f32, dist: f32) -> f32 {
-        self.sample_uv256(u, v, dist) as f32 / 256.0
+    fn sample_uv(&self, u: f32, v: f32, dist: f32, bias_scale: f32) -> f32 {
+        self.sample_uv256(u, v, dist, bias_scale) as f32 / 256.0
     }
     /// PCF 3x3 -> faktor terang 0..256. Jalur interior (hampir semua
     /// piksel) tanpa clamp per tap; tepi peta jatuh ke jalur clamp.
-    fn sample_uv256(&self, u: f32, v: f32, dist: f32) -> i32 {
+    fn sample_uv256(&self, u: f32, v: f32, dist: f32, bias_scale: f32) -> i32 {
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             return 256;
         }
         let size = self.size as i32;
         let cx = (u * self.size as f32) as i32;
         let cy = ((1.0 - v) * self.size as f32) as i32;
-        let limit = dist - self.bias;
+        let limit = dist - self.bias * bias_scale;
         let depth = &self.depth;
         let mut lit = 0i32;
         if cx >= 1 && cx + 1 < size && cy >= 1 && cy + 1 < size {
@@ -1630,10 +2029,10 @@ fn build_shadow_map(
                 });
             }
         });
-        return ShadowMap { depth, size, view, extent: cfg.extent, strength: cfg.strength.clamp(0.0, 1.0), bias: cfg.bias };
+        return ShadowMap { depth, size, view, extent: cfg.extent, strength: cfg.strength.clamp(0.0, 1.0), bias: cfg.bias, normal_offset: cfg.normal_offset(), light_dir: dir };
     }
     shadow_raster_band(&mut depth, size, 0, size, cfg, view, tris);
-    ShadowMap { depth, size, view, extent: cfg.extent, strength: cfg.strength.clamp(0.0, 1.0), bias: cfg.bias }
+    ShadowMap { depth, size, view, extent: cfg.extent, strength: cfg.strength.clamp(0.0, 1.0), bias: cfg.bias, normal_offset: cfg.normal_offset(), light_dir: dir }
 }
 
 fn shadow_raster_band(
@@ -1937,13 +2336,16 @@ fn raster_band(
                     } else {
                         (0.0, 0.0, 0.0, 0.0)
                     };
+                    let shadow_bias_scale = shadow.map(|sm| {
+                        Shadow3D::slope_bias_scale(tri.normal.dot(sm.light_dir))
+                    }).unwrap_or(1.0);
                     let (mut su_cur, su_step, mut sv_cur, sv_step, mut sd_cur, sd_step) =
                         if shadowed {
                             if let Some(sm) = shadow {
                                 let len = (x_end - x_start).max(1) as f32;
                                 let w_end = world_cur + world_step * (len - 1.0);
-                                let (u0, v0, d0) = sm.coords(world_cur + tri.normal * 0.06);
-                                let (u1, v1, d1) = sm.coords(w_end + tri.normal * 0.06);
+                                let (u0, v0, d0) = sm.coords(world_cur + tri.normal * sm.normal_offset);
+                                let (u1, v1, d1) = sm.coords(w_end + tri.normal * sm.normal_offset);
                                 (u0, (u1 - u0) / len, v0, (v1 - v0) / len, d0, (d1 - d0) / len)
                             } else {
                                 (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -2026,7 +2428,7 @@ fn raster_band(
                                 let (ir, ig, ib, _) = images[tri.tex_img as usize]
                                     .sample(iu_cur, iv_cur, img_lod);
                                 let lit256 = if shadowed {
-                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
+                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur, shadow_bias_scale)).unwrap_or(256)
                                 } else { 256 };
                                 let ft = if fog_active { ft_cur.clamp(0.0, 1.0) } else { 0.0 };
                                 let (br, bg, bb) = if tri.smooth {
@@ -2048,7 +2450,7 @@ fn raster_band(
                             } else if tri.smooth && !textured && !has_image && sa >= 0.999 {
                                 depth[idx] = inv_w;
                                 let lit256 = if shadowed {
-                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
+                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur, shadow_bias_scale)).unwrap_or(256)
                                 } else { 256 };
                                 let ft = if fog_active { ft_cur.clamp(0.0, 1.0) } else { 0.0 };
                                 let (mut r, mut g, mut b) = rgb_cur;
@@ -2072,7 +2474,7 @@ fn raster_band(
                                 let strength256 = (tri.material.texture_strength.clamp(0.0, 1.0) * fade * 256.0) as i32;
                                 let m = (256 - ((256 - m256_raw) * strength256 >> 8)) as f32 / 256.0;
                                 let lit256 = if shadowed {
-                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur)).unwrap_or(256)
+                                    shadow.map(|sm| sm.sample_uv256(su_cur, sv_cur, sd_cur, shadow_bias_scale)).unwrap_or(256)
                                 } else { 256 };
                                 let m256 = (m * 256.0) as i32 * lit256 >> 8;
                                 let ft = if fog_active { (ft_cur.clamp(0.0, 1.0) * 256.0) as i32 } else { 0 };
@@ -2151,7 +2553,7 @@ fn raster_band(
                                     }
                                     if shadowed {
                                         if let Some(sm) = shadow {
-                                            let lit = sm.sample_uv(su_cur, sv_cur, sd_cur);
+                                            let lit = sm.sample_uv(su_cur, sv_cur, sd_cur, shadow_bias_scale);
                                             r *= lit;
                                             g *= lit;
                                             b *= lit;
@@ -2517,7 +2919,7 @@ pub fn render_scene3d_styled_stats(
             let rgba = shade_color(
                 base, tint, &scene.light, light_dir, normal, emissive,
                 &material, view_dir, quality.hemisphere,
-                point_lights, centroid_world, rim, pbr,
+                point_lights, centroid_world, rim, pbr, quality.environment,
             );
             if rgba.3 <= 0.001 {
                 continue;
@@ -2541,13 +2943,16 @@ pub fn render_scene3d_styled_stats(
                     let c = shade_color(
                         base, tint, &scene.light, light_dir, n, emissive,
                         &material, vd, quality.hemisphere,
-                        point_lights, wp, rim, pbr,
+                        point_lights, wp, rim, pbr, quality.environment,
                     );
-                    (c.0, c.1, c.2)
+                    let ao = obj.mesh.ao_at(i);
+                    (c.0 * ao, c.1 * ao, c.2 * ao)
                 };
                 [shade_at(i0, w0), shade_at(i1, w1), shade_at(i2, w2)]
             } else {
-                [(rgba.0, rgba.1, rgba.2); 3]
+                // Flat: AO rata-rata segitiga (v0.11 vertex AO kontrak).
+                let ao = (obj.mesh.ao_at(i0) + obj.mesh.ao_at(i1) + obj.mesh.ao_at(i2)) / 3.0;
+                [(rgba.0 * ao, rgba.1 * ao, rgba.2 * ao); 3]
             };
             let uv_of = |i: usize| obj.mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
             let fog_of = |p: Vec3| scene.fog.as_ref().map(|fg| fog_factor(fg, -p.z)).unwrap_or(0.0);
@@ -3381,6 +3786,36 @@ mod tests {
     }
 
     #[test]
+    fn shadow_bias_slope_dan_offset_texel() {
+        // Rumus bersama CPU/GPU: grazing bias 4x, frontal 1x.
+        assert_eq!(Shadow3D::slope_bias_scale(1.0), 1.0);
+        assert_eq!(Shadow3D::slope_bias_scale(0.0), 4.0);
+        assert!(Shadow3D::slope_bias_scale(0.5) > Shadow3D::slope_bias_scale(0.9));
+        // Offset mengikuti texel: extent kecil tidak lagi 0,06 tetap.
+        let kecil = Shadow3D { size: 1024, extent: 1.3, strength: 0.5, bias: 0.02 };
+        let besar = Shadow3D { size: 1024, extent: 30.0, strength: 0.5, bias: 0.18 };
+        assert!(kecil.normal_offset() < 0.01, "{}", kecil.normal_offset());
+        assert!(besar.normal_offset() > 0.05, "{}", besar.normal_offset());
+    }
+
+    #[test]
+    fn shadow_acne_muka_grazing_minim() {
+        // Lantai miring menghadap cahaya grazing: tanpa objek lain,
+        // shadow-map tidak boleh menggelapkan dirinya sendiri (acne).
+        let ground = Mesh3D::plane_rect(24.0, 24.0, rgb(210, 210, 210));
+        let mut scene = Scene3D::new(Camera3D::new(Vec3::new(0.0, 9.0, 11.0), Vec3::ZERO));
+        scene.light = Light3D { direction: Vec3::new(0.85, 0.35, 0.2), ambient: 0.5, ..Default::default() };
+        let objs = [StyledObject3D::new(Object3D::new(&ground, Transform3D::identity()))];
+        let plain = render_scene3d_styled(&scene, &objs, &Quality3D::default(), 200, 200);
+        let mut q = Quality3D::default();
+        q.shadows = Some(Shadow3D { size: 512, extent: 14.0, strength: 0.8, bias: 0.05 });
+        let shadow = render_scene3d_styled(&scene, &objs, &q, 200, 200);
+        let acne = plain.data().chunks_exact(4).zip(shadow.data().chunks_exact(4))
+            .filter(|(a, b)| a[3] > 0 && (a[0] as i32 - b[0] as i32) > 25).count();
+        assert!(acne < 40, "piksel acne {acne}");
+    }
+
+    #[test]
     fn billboard_softdisc_alpha_radial_dan_threads_sama() {
         let disc = Mesh3D::quad(1.0, 1.0, crate::rgba(240, 240, 255, 200));
         let scene = scene_cam(Vec3::new(3.0, 2.0, 6.0));
@@ -3423,6 +3858,17 @@ mod tests {
         let smooth = render_scene3d_styled(&scene, &objs, &q, 160, 160);
         assert_ne!(raw.data(), smooth.data(), "fxaa mengubah tepi");
         assert_eq!(px(&raw, 80, 80), px(&smooth, 80, 80), "interior datar tak berubah");
+    }
+    #[test]
+    fn sphere_pole_tanpa_degenerate() {
+        for (ws, hs) in [(24, 16), (256, 192), (4, 3)] {
+            let m = Mesh3D::sphere(1.0, ws, hs, rgb(255, 255, 255));
+            let a = m.audit();
+            assert_eq!(a.degenerate_triangles, 0, "{ws}x{hs}: {a:?}");
+            assert!(a.signed_volume > 1.5, "winding keluar, volume positif: {}", a.signed_volume);
+            assert_eq!(m.uvs.len(), m.positions.len());
+            assert_eq!(m.normals.len(), m.positions.len());
+        }
     }
     #[test]
     fn sphere_cone_dan_point_light() {
@@ -3594,6 +4040,29 @@ f -4/-4/1 -2/-2/1 -1/-1/1
     }
 
     #[test]
+    fn environment_ibl_lifts_metal() {
+        // M1: logam tanpa environment = void gelap (kritik Gemini);
+        // dengan IBL gradient harus terangkat terukur.
+        let ball = Mesh3D::sphere(1.4, 24, 16, rgb(240, 185, 65));
+        let mut scene = scene_cam(Vec3::new(0.0, 0.6, 6.0));
+        scene.light = Light3D { direction: Vec3::new(0.6, 0.8, 0.7), ambient: 0.25, ..Default::default() };
+        let render = |q: &Quality3D| {
+            let o = StyledObject3D::new(Object3D::new(&ball, Transform3D::identity()))
+                .with_material(Material3D::default().smooth())
+                .with_pbr(Pbr3D::new(0.25, 0.9));
+            render_scene3d_styled(&scene, &[o], q, 200, 200)
+        };
+        let no_env = render(&Quality3D::default());
+        let with_env = render(&Quality3D::default().with_environment(Environment3D::studio()));
+        let d = crate::verify::diff_pixmaps(&no_env, &with_env).unwrap();
+        assert!(d.mae > 1.0, "env MAE {}", d.mae);
+        assert!(measure_pixmap(&with_env).mean_luma > measure_pixmap(&no_env).mean_luma);
+        // Gradient: langit lebih terang dari tanah, sun glow arah matahari.
+        let env = Environment3D::studio();
+        assert!(env.sample(Vec3::new(0.0, 1.0, 0.0)).0 > env.sample(Vec3::new(0.0, -1.0, 0.0)).0);
+    }
+
+    #[test]
     fn pbr_logam_vs_dielektrik_dan_roughness() {
         // Bola smooth: highlight GGX terbaca sebagai puncak terang.
         let ball = Mesh3D::sphere(1.4, 24, 16, rgb(200, 170, 90));
@@ -3653,5 +4122,40 @@ f -4/-4/1 -2/-2/1 -1/-1/1
         };
         assert!((subj(dz.sample(0.0)) - subj(dz.sample(1.0))).abs() < 0.01,
             "ukuran subjek dolly-zoom tetap");
+    }
+
+    #[test]
+    fn mesh_contract_audit_catches_violations() {
+        let good = Mesh3D::cuboid(1.0, 1.0, 1.0, [rgb(255, 255, 255); 6]);
+        let a = good.audit();
+        assert!(a.is_valid(), "{:?}", a.errors);
+        assert!(a.signed_volume > 0.99 && a.signed_volume < 1.01, "vol {}", a.signed_volume);
+        let mut bad = good.clone();
+        bad.uvs.pop();
+        bad.indices.push([0, 1, 9999]);
+        bad.positions[0].x = f32::NAN;
+        let a = bad.audit();
+        assert!(!a.is_valid() && a.errors.len() >= 3, "{:?}", a.errors);
+        assert!(bad.validate_contract().is_err());
+        // Mesh terbuka sah: warning, bukan error.
+        let open = Mesh3D::quad(2.0, 2.0, rgb(255, 255, 255));
+        let a = open.audit();
+        assert!(a.is_valid() && a.open_edges > 0 && !a.is_watertight());
+    }
+
+    #[test]
+    fn smooth_normals_duplicate_positions_agree() {
+        // Ekspansi OBJ: vertex duplikat per sudut harus senormal.
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 4 2\n";
+        let mut m = Mesh3D::from_obj_str(obj, rgb(255, 255, 255)).unwrap();
+        m.compute_smooth_normals();
+        assert_eq!(m.normals.len(), m.positions.len());
+        for i in 0..m.positions.len() {
+            for j in 0..m.positions.len() {
+                if m.positions[i] == m.positions[j] {
+                    assert_eq!(m.normals[i], m.normals[j]);
+                }
+            }
+        }
     }
 }

@@ -56,6 +56,28 @@ pub mod cloth;
 /// ledakan/debris/percikan, v0.7): `use vox_engine::vfx::*;`.
 pub mod vfx;
 
+/// Modeling prosedural (v0.10): lathe/sweep/loft/extrude/torus/
+/// bevel-box/subdivision/baked-AO/displacement. Terinspirasi
+/// permukaan modeling Bloodshot (anomalyco/bloodshot, MIT),
+/// implementasi sendiri: `use vox_engine::modeling::*;`.
+pub mod modeling;
+
+/// Path tracer CPU deterministik (v0.10): BVH, GI multi-bounce,
+/// metal roughness, emissive, sun NEE. Jalur hero-still/lookdev.
+pub mod pathtrace;
+
+/// Import glTF 2.0/GLB tanpa dependensi (v0.10): node transform,
+/// PBR metallic-roughness, UV/normal.
+pub mod gltf;
+
+/// Compositing/LRCV engine (v0.10): bloom/halation/grain/vignette/
+/// grade, motion-blur accumulation, depth of field.
+pub mod comp;
+
+/// Verifikasi frame (v0.10): MAE/PSNR/SSIM/exact/near pixel-per-
+/// pixel, proof hash, gerbang golden regression.
+pub mod verify;
+
 /// Backend GPU penuh (v0.8, feature `gpu`): seluruh permukaan render
 /// scene3d (mesh/tekstur/PBR/rim/point/shadow PCF/fog/outline/
 /// billboard/pass clay-wire/FXAA/SSAA) di wgpu — Vulkan/Metal/DX12/

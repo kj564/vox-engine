@@ -1013,8 +1013,8 @@ impl Cloth {
             indices: Vec::new(),
             face_colors: Vec::new(),
             uvs: Vec::new(),
-            normals: Vec::new(),
-        };
+            normals: Vec::new(), vertex_ao: Vec::new(), face_materials: Vec::new(),
+};
         self.write_mesh(&mut mesh, color);
         mesh
     }
