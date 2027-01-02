@@ -24,8 +24,8 @@ fn main() {
     }
     let mut mesh = Mesh3D {
         positions: Vec::new(), indices: Vec::new(), face_colors: Vec::new(),
-        uvs: Vec::new(), normals: Vec::new(),
-    };
+        uvs: Vec::new(), normals: Vec::new(), vertex_ao: Vec::new(), face_materials: Vec::new(),
+};
     for (label, dt) in [("24fps", 1.0 / 24.0), ("30fps", 1.0 / 30.0), ("60fps", 1.0 / 60.0)] {
         let n = 600;
         let t0 = Instant::now();

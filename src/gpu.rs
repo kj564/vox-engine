@@ -726,7 +726,7 @@ fn uniform_data(
         None => push_mat4(&mut u, Mat4::identity()),
     }
     let shadow_size = shadow.map(|(c, _, _)| c.size.clamp(128, 2048) as f32).unwrap_or(1024.0);
-    u.extend_from_slice(&[1.0 / shadow_size, 0.0, 0.0, 0.0]);
+    u.extend_from_slice(&[1.0 / shadow_size, shadow.map(|(c, _, _)| c.normal_offset()).unwrap_or(0.0), 0.0, 0.0]);
     for i in 0..MAX_POINT_LIGHTS {
         if let Some(pl) = points.get(i) {
             u.extend_from_slice(&[pl.position.x, pl.position.y, pl.position.z, pl.radius.max(0.01)]);
@@ -753,7 +753,7 @@ struct Uniforms {
     rim_dir: vec4<f32>,       // xyz, shadow_bias_ndc
     rim_color: vec4<f32>,     // rgb, point_count
     shadow_vp: mat4x4<f32>,
-    shadow_params: vec4<f32>, // texel, -, -, -
+    shadow_params: vec4<f32>, // texel, normal_offset, -, -
     points: array<PointLight, 8>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -844,12 +844,13 @@ fn pattern_uv(kind: f32, scale: f32, world: vec3<f32>, local: vec3<f32>, n: vec3
 }
 fn shadow_factor(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     if (u.hemi_sky.w < 0.5) { return 1.0; }
-    let p = world + normal * 0.06;
+    let p = world + normal * u.shadow_params.y;
     let clip = u.shadow_vp * vec4<f32>(p, 1.0);
     let ndc = clip.xyz / clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { return 1.0; }
-    let ref_depth = ndc.z - u.rim_dir.w;
+    let slope = 1.0 + 3.0 * (1.0 - clamp(dot(normal, normalize(u.light_dir.xyz)), 0.0, 1.0));
+    let ref_depth = ndc.z - u.rim_dir.w * slope;
     let texel = u.shadow_params.x;
     var lit = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {

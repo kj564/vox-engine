@@ -299,7 +299,7 @@ fn grid_mesh(
         }
     }
     let face_colors = vec![crate::rgb(255, 255, 255); indices.len()];
-    Mesh3D { positions, indices, face_colors, uvs, normals }
+    Mesh3D { positions, indices, face_colors, uvs, normals, vertex_ao: Vec::new(), face_materials: Vec::new() }
 }
 
 /// Teks permukaan siap tempel: mesh ber-UV + tekstur ber-mip.
